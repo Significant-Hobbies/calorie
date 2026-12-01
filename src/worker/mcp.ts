@@ -317,8 +317,8 @@ export function registerMcpRoutes(app: App) {
     const search = c.req.query('q')?.trim().slice(0, 60);
     const lifecycleWhere =
       c.req.query('status') === 'archived' ? 'archived_at IS NOT NULL' : 'archived_at IS NULL';
-    const escaped = search?.replaceAll('%', '\\%').replaceAll('_', '\\_');
-    const where = `user_id = ? AND ${lifecycleWhere}${search ? " AND name LIKE ? ESCAPE '\\\\'" : ''}`;
+    const escaped = search?.replace(/[!%_]/gu, '!$&');
+    const where = `user_id = ? AND ${lifecycleWhere}${search ? " AND name LIKE ? ESCAPE '!'" : ''}`;
     const binds = search ? [c.get('mcpUserId'), `%${escaped}%`] : [c.get('mcpUserId')];
     const [result, count] = await Promise.all([
       c.env.DB.prepare(

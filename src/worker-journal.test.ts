@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
+import { createReadToken, hashReadToken } from './server/read-tokens';
 import app from './worker';
 
 type StoredFood = {
@@ -201,6 +202,60 @@ function payload(id: string, name: string, calories = 100) {
     fibreG: 2,
   };
 }
+
+describe('MCP saved-food search', () => {
+  it('matches text and literal wildcards in active foods for one owner', async () => {
+    const fixture = database({
+      uniqueNames: true,
+      foods: [
+        food('literal', 'calorie-user', 'Apple %_! bowl'),
+        food('ordinary', 'calorie-user', 'Apple plain'),
+        food('foreign', 'another-user', 'Apple %_! bowl'),
+        food('archived', 'calorie-user', 'Archived %_! apple'),
+      ],
+    });
+
+    try {
+      const token = createReadToken();
+      await fixture.db
+        .prepare(
+          'CREATE TABLE mcp_read_tokens (token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, revoked_at INTEGER)'
+        )
+        .bind()
+        .run();
+      await fixture.db
+        .prepare('INSERT INTO mcp_read_tokens (token_hash, user_id) VALUES (?, ?)')
+        .bind(await hashReadToken(token), 'calorie-user')
+        .run();
+      await fixture.db
+        .prepare('UPDATE foods SET archived_at = ? WHERE id = ?')
+        .bind(1, 'archived')
+        .run();
+
+      for (const [query, expectedIds] of [
+        ['apple', ['literal', 'ordinary']],
+        ['%_!', ['literal']],
+      ] as const) {
+        const url = new URL('https://calorie.example/api/mcp/foods');
+        url.searchParams.set('q', query);
+        const response = await app.fetch(
+          new Request(url, { headers: { Authorization: `Bearer ${token}` } }),
+          environment(fixture.db)
+        );
+
+        expect(response.status).toBe(200);
+        const body = await response.json<{
+          items: Array<{ id: string }>;
+          page: { total: number };
+        }>();
+        expect(body.items.map(({ id }) => id)).toEqual(expectedIds);
+        expect(body.page.total).toBe(expectedIds.length);
+      }
+    } finally {
+      fixture.close();
+    }
+  });
+});
 
 describe('legacy saved-food creation', () => {
   it('replays the existing owner row without overwriting changed input', async () => {
