@@ -6,36 +6,11 @@ import XCTest
 
 final class CalorieOnboardingTests: XCTestCase {
     func testSyncStatusUsesHumanLanguageForEveryState() {
-        XCTAssertEqual(CalorieSyncStatusCopy.text(for: .localOnly, pendingCount: 0), "On this device")
-        XCTAssertEqual(CalorieSyncStatusCopy.text(for: .pending, pendingCount: 1), "1 change waiting")
-        XCTAssertEqual(CalorieSyncStatusCopy.text(for: .pending, pendingCount: 3), "3 changes waiting")
-        XCTAssertEqual(CalorieSyncStatusCopy.text(for: .synced, pendingCount: 0), "Up to date")
-        XCTAssertEqual(CalorieSyncStatusCopy.text(for: .conflict, pendingCount: 0), "Choice required")
-        XCTAssertEqual(CalorieSyncStatusCopy.text(for: .failed, pendingCount: 0), "Sync needs attention")
-    }
-
-    func testAccountCopyIsAppleFirstLocalFirstAndCustomerFacing() {
-        XCTAssertTrue(CalorieAccountCopy.unsignedOverview.contains("without an account"))
-        XCTAssertTrue(CalorieAccountCopy.unsignedOverview.contains("Sign in with Apple"))
-        XCTAssertTrue(CalorieAccountCopy.googleRecovery.contains("Previously connected"))
-        XCTAssertTrue(CalorieAccountCopy.googleRecovery.contains("Google"))
-        XCTAssertTrue(CalorieAccountCopy.connectedOverview.contains("iCloud"))
-        XCTAssertTrue(CalorieAccountCopy.connectedOverview.contains("Significant Hobbies"))
-
-        let customerFacingCopy = [
-            CalorieAccountCopy.unsignedOverview,
-            CalorieAccountCopy.googleRecovery,
-            CalorieAccountCopy.connectedOverview,
-            CalorieAccountCopy.appleLinked,
-            CalorieAccountCopy.appleLinkPrompt,
-            CalorieAccountCopy.onboardingLocalFirst,
-            CalorieAccountCopy.existingAccountConnected,
-            CalorieAccountCopy.accountJournalReplacement,
-        ].joined(separator: " ").lowercased()
-
-        for implementationTerm in ["cloudflare", "d1", "identity matching", "on the web", "web history", "web journal"] {
-            XCTAssertFalse(customerFacingCopy.contains(implementationTerm))
-        }
+        XCTAssertEqual(CalorieSyncStatusCopy.text(for: .localOnly), "On this device")
+        XCTAssertEqual(CalorieSyncStatusCopy.text(for: .pending), "Sync pending")
+        XCTAssertEqual(CalorieSyncStatusCopy.text(for: .synced), "Up to date")
+        XCTAssertEqual(CalorieSyncStatusCopy.text(for: .conflict), "On this device")
+        XCTAssertEqual(CalorieSyncStatusCopy.text(for: .failed), "Sync needs attention")
     }
 
     func testEmptyJournalPresentsOnboarding() {
@@ -88,7 +63,7 @@ final class CalorieOnboardingTests: XCTestCase {
     func testExistingJournalSeesIllustratedOnboardingUntilDismissed() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
-        let model = AppModel(store: store, mirror: nil, legacyJournal: nil)
+        let model = AppModel(store: store)
         await model.load()
         XCTAssertTrue(model.shouldPresentCalorieOnboarding(completed: false))
         XCTAssertFalse(model.shouldPresentCalorieOnboarding(completed: true))
@@ -104,7 +79,7 @@ final class CalorieOnboardingTests: XCTestCase {
     func testExploreFirstPersistsUnsetTargetsWithoutLoggingFood() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
-        let model = AppModel(store: store, mirror: nil, legacyJournal: nil)
+        let model = AppModel(store: store)
         await model.load()
 
         XCTAssertNil(model.document.profile.manualCalorieTarget)
@@ -120,7 +95,7 @@ final class CalorieOnboardingTests: XCTestCase {
         XCTAssertNil(persisted.profile.manualMacroTargets)
         XCTAssertTrue(persisted.profile.onboardingComplete == true)
 
-        let reloaded = AppModel(store: store, mirror: nil, legacyJournal: nil)
+        let reloaded = AppModel(store: store)
         await reloaded.load()
         XCTAssertNil(reloaded.targetExplanation)
         let food = Food(name: "Fixture meal", servingName: "1 serving", nutrients: Nutrients(calories: 400))
@@ -148,7 +123,7 @@ final class CalorieOnboardingTests: XCTestCase {
                 servings: 1, meal: .lunch, at: Date(timeIntervalSince1970: 1_700_000_000)
             )
             try await store.save(original)
-            let model = AppModel(store: store, mirror: nil, legacyJournal: nil)
+            let model = AppModel(store: store)
             await model.load()
             let expectedTargets = TargetCalculator.targets(for: original.profile)
             let saved = await model.completeExploringFirst()
@@ -167,7 +142,7 @@ final class CalorieOnboardingTests: XCTestCase {
     func testCompletionUsesTheRealStoreAndLeavesSkippedTargetsUnset() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
-        let model = AppModel(store: store, mirror: nil, legacyJournal: nil)
+        let model = AppModel(store: store)
         await model.load()
         let food = Food(
             name: "First apple",
@@ -196,7 +171,7 @@ final class CalorieOnboardingTests: XCTestCase {
     func testManualAndReusablePathPersistsBothChoices() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
-        let model = AppModel(store: store, mirror: nil, legacyJournal: nil)
+        let model = AppModel(store: store)
         await model.load()
         let targets = Nutrients(calories: 2_000, protein: 110, carbohydrates: 230, fibre: 30)
         let food = Food(

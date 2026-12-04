@@ -12,6 +12,12 @@ struct RootView: View {
         Group {
             if model.isLoading {
                 ProgressView("Opening your food journal…")
+            } else if model.isRestoringCloud {
+                VStack(spacing: 18) {
+                    ProgressView("Checking iCloud for your journal…")
+                    Button("Open on this iPhone") { model.continueWhileRestoring() }
+                        .frame(minHeight: 44)
+                }
             } else if !model.hasLoadedDocument {
                 NavigationStack { YouView(recoveryOnly: true) }
             } else if isOnboardingSessionActive || model.shouldPresentCalorieOnboarding(completed: onboardingCompleted) {
@@ -29,7 +35,6 @@ struct RootView: View {
         .sheet(isPresented: $model.isQuickLogPresented) {
             QuickLogView()
         }
-        .sheet(isPresented: $model.isApprovalPresented) { ApprovalView() }
         .overlay(alignment: .bottom) {
             if model.lastDeletedEntry != nil {
                 HStack {
@@ -70,53 +75,6 @@ struct RootView: View {
             NavigationStack { YouView() }
                 .tabItem { Label("you", systemImage: "person.crop.circle.fill").accessibilityLabel("You") }
                 .tag(3)
-        }
-    }
-}
-
-private struct ApprovalView: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    botanicalHeader("Connect your journal", subtitle: "Nothing changes until you approve.")
-                    Text("This journal can sync privately to \(model.account?.email ?? "your account"). Records merge automatically — the newest version of each record wins — and a fresh install can restore from either iCloud or Significant Hobbies.")
-                        .font(CalorieType.subheadline)
-                        .foregroundStyle(.secondary)
-                    Button { Task { await model.approveCloudAccount() } } label: {
-                        Label("connect this journal", systemImage: "checkmark.icloud.fill").accessibilityLabel("Connect this journal")
-                            .frame(maxWidth: .infinity, minHeight: 48)
-                    }
-                    .buttonStyle(SMButtonStyle(.brand))
-                    .disabled(model.isAccountWorking)
-                }
-                .padding(18)
-            }
-            .botanicalBackground()
-            .botanicalNavigationTitle("Journal connection")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Decide later") { model.deferApproval() }
-                        .textCase(.lowercase).accessibilityLabel("Decide later")
-                        .disabled(model.isAccountWorking)
-                }
-            }
-            .overlay {
-                if model.isAccountWorking {
-                    ZStack {
-                        Rectangle().fill(.ultraThinMaterial)
-                        ProgressView("Connecting your journal…")
-                            .padding(20)
-                            .background(CaloriePalette.surface)
-                            .clipShape(RoundedRectangle(cornerRadius: 14))
-                    }
-                    .ignoresSafeArea()
-                }
-            }
-            .interactiveDismissDisabled(model.isAccountWorking)
         }
     }
 }
