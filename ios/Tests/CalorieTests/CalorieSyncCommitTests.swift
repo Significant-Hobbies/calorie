@@ -299,6 +299,28 @@ final class CalorieSyncCommitTests: XCTestCase {
         XCTAssertEqual(remote, [foreign])
     }
 
+    func testLegacyBackupMergesWithNewLocalEntriesAndCanBeImportedAgain() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = CalorieStore(fileURL: root.appending(path: "journal.json"))
+        let model = AppModel(store: store)
+        await model.load()
+        let data = LegacyExportFixture.data()
+
+        await model.prepareImport(data)
+        XCTAssertNotNil(model.legacyImport)
+        await model.addWater(350)
+        await model.confirmImport()
+
+        let merged = try await store.load()
+        XCTAssertEqual(merged.waterEntries.filter { $0.millilitres == 350 }.count, 1)
+        XCTAssertTrue(merged.foodEntries.contains { $0.foodName == "Legacy oats" })
+        await model.prepareImport(data)
+        await model.confirmImport()
+        let replayed = try await store.load()
+        XCTAssertEqual(replayed, merged)
+    }
+
     func testConfirmImportKeepsJournalWhenBookkeepingResetFails() async throws {
         let f = try CommitFixture()
         defer { f.cleanup() }
@@ -436,5 +458,42 @@ private enum CaloriePullFixture {
             MirrorRecord(name: "theme-\(CalorieMirrorNaming.themeID)", modifiedAt: at, payload: payload(#"{"recordType":"theme","theme":"Dark"}"#)),
             MirrorRecord(name: "note-2026-09-01", modifiedAt: at, payload: payload(#"{"recordType":"dailyNote","date":"2026-09-01","text":"Pulled note"}"#)),
         ]
+    }
+}
+private enum LegacyExportFixture {
+    static func data() -> Data {
+        Data(#"""
+        {
+          "schema": "calorie-journal-backup",
+          "version": 2,
+          "generatedAt": "2026-09-01T00:00:00Z",
+          "profile": {
+            "displayName": "Legacy",
+            "activityLevel": "moderate",
+            "goal": "maintain",
+            "waterTargetMl": 2500
+          },
+          "foods": [
+            {
+              "id": "legacy-food-1",
+              "name": "Legacy oats",
+              "servingMode": "serving",
+              "unitLabel": "1 bowl",
+              "defaultAmount": 60,
+              "calories": 380,
+              "carbsG": 66,
+              "proteinG": 12,
+              "fibreG": 9,
+              "favourite": true
+            }
+          ],
+          "entries": [],
+          "waterEntries": [],
+          "medications": [],
+          "medicationCheckIns": [],
+          "weights": [],
+          "cycleSessions": []
+        }
+        """#.utf8)
     }
 }

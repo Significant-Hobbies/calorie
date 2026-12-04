@@ -56,13 +56,21 @@ final class AppModel {
         self.interactionMetrics = interactionMetrics ?? LocalInteractionMetricsStore(
             fileURL: store.fileURL.deletingLastPathComponent().appending(path: "interaction-metrics-v1.json")
         )
-        let arguments = ProcessInfo.processInfo.arguments
+        let arguments = Self.demoArguments
         interactionMetricsEnabled = !arguments.contains(where: {
             $0.hasSuffix("-demo") || $0 == "--persistent-ui-fixture" || $0 == "--cleanup-persistent-ui-fixture"
         })
         if arguments.contains("--progress-demo") { selectedTab = 1 }
         if arguments.contains("--foods-demo") { selectedTab = 2 }
         if arguments.contains("--you-demo") { selectedTab = 3 }
+    }
+
+    private static var demoArguments: [String] {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments
+        #else
+        []
+        #endif
     }
 
     var cloudStatusText: String {
@@ -130,7 +138,7 @@ final class AppModel {
     func load(restoringCloud: Bool = false) async {
         defer { isLoading = false }
         do {
-            let arguments = ProcessInfo.processInfo.arguments
+            let arguments = Self.demoArguments
             if arguments.contains("--recovery-demo") { throw CocoaError(.fileReadCorruptFile) }
             if arguments.contains("--reset-onboarding") {
                 CalorieOnboardingPreferences.reset()
