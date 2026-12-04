@@ -39,7 +39,7 @@ public enum CloudJournalMapper {
             throw CalorieError.unsupportedSchema(export.version)
         }
         let generatedAt = ISO8601DateFormatter().date(from: export.generatedAt) ?? Date.distantPast
-        let foodByID = Dictionary(uniqueKeysWithValues: export.foods.map { ($0.id, $0) })
+        let foodByID = Dictionary(export.foods.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let foods = export.foods.map(mapFood)
         let weights = export.weights.map {
             WeightEntry(id: stableUUID($0.id), date: date($0.recordedAt), kilograms: $0.weightKg)
@@ -96,9 +96,8 @@ public enum CloudJournalMapper {
     }
 
     /// Adds the legacy worker's journal into the local document without
-    /// duplicating records. Used once during the move to the shared mirror —
-    /// legacy export entities carry the same stable IDs, so repeating the
-    /// import is a no-op rather than a rewrite.
+    /// duplicating records. Legacy export entities carry stable IDs, so
+    /// importing the same backup again does not duplicate entries.
     public static func mergeLegacyImport(
         into local: CalorieDocument,
         cloud: CloudJournalSnapshot
@@ -128,9 +127,9 @@ public enum CloudJournalMapper {
 
     private static func merge<Value: Identifiable>(_ cloud: [Value], _ local: [Value]) -> [Value]
     where Value.ID: Hashable {
-        var values = cloud
-        var indexes = Dictionary(uniqueKeysWithValues: cloud.enumerated().map { ($0.element.id, $0.offset) })
-        for value in local {
+        var values: [Value] = []
+        var indexes: [Value.ID: Int] = [:]
+        for value in cloud + local {
             if let index = indexes[value.id] {
                 values[index] = value
             } else {

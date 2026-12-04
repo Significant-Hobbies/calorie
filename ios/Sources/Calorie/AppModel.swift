@@ -1,5 +1,4 @@
 import CalorieCore
-import CryptoKit
 import Foundation
 import Observation
 import PersonalSyncKit
@@ -23,58 +22,65 @@ final class AppModel {
     var lastDeletedEntry: FoodEntry?
     var importPreview: CalorieDocument?
     var isImportConfirmationPresented = false
-    var isApprovalPresented = false
-    private(set) var isAccountWorking = false
-    private(set) var accountNotice: String?
-    private(set) var pendingSyncCount = 0
+    private(set) var needsCloudConfirmation = false
+    private(set) var cloudNotice: String?
+    private(set) var isRestoringCloud = false
+    private var isOpeningJournal = false
     private(set) var isSyncing = false
     private(set) var forceCalorieOnboarding = false
 
     private let store: CalorieStore
-    private let mirror: PersonalMirrorConnection?
-    private let legacyJournal: (any LegacyCalorieServing)?
+    private var mirror: MirrorRuntime?
+    private var cloudOwner: CalorieCloudOwner?
+    private let useCloudKit: Bool
     private let interactionMetrics: LocalInteractionMetricsStore
     private let interactionMetricsEnabled: Bool
     private var activeLocalMutations = 0
-    private var localMutationRevision = 0
     private var syncRequestedAfterMutation = false
-
-    var account: CalorieAccount? { mirror?.account.session.map(CalorieAccount.init) }
-    var accountModel: PersonalAccountModel? { mirror?.account }
-
-    /// Signed in but the journal is not bound to this account yet — either it
-    /// was never connected, or a legacy build left it in `conflict` waiting
-    /// for the retired journal-choice sheet.
-    var needsAccountApproval: Bool {
-        guard let userID = account?.userID else { return false }
-        return document.cloudAccountID == nil
-            || (document.syncState == .conflict && document.cloudAccountID == userID)
-    }
-
-    var isBoundToDifferentAccount: Bool {
-        guard let userID = account?.userID, let bound = document.cloudAccountID else { return false }
-        return bound != userID
-    }
+    private var mayBindCloud = false
+    private var cloudAccessEnabled: Bool
+    private(set) var legacyImport: CloudJournalSnapshot?
 
     init(
         store: CalorieStore = CalorieStore(),
-        mirror: PersonalMirrorConnection? = AppModel.makeMirrorConnection(),
-        legacyJournal: (any LegacyCalorieServing)? = LegacyCalorieJournal(),
+        useCloudKit: Bool = false,
+        mirror: MirrorRuntime? = nil,
+        cloudOwner: CalorieCloudOwner? = nil,
         interactionMetrics: LocalInteractionMetricsStore? = nil
     ) {
         self.store = store
         self.mirror = mirror
-        self.legacyJournal = legacyJournal
+        self.cloudOwner = cloudOwner
+        self.useCloudKit = useCloudKit
+        cloudAccessEnabled = !useCloudKit && cloudOwner == nil
         self.interactionMetrics = interactionMetrics ?? LocalInteractionMetricsStore(
             fileURL: store.fileURL.deletingLastPathComponent().appending(path: "interaction-metrics-v1.json")
         )
-        let arguments = ProcessInfo.processInfo.arguments
+        let arguments = Self.demoArguments
         interactionMetricsEnabled = !arguments.contains(where: {
             $0.hasSuffix("-demo") || $0 == "--persistent-ui-fixture" || $0 == "--cleanup-persistent-ui-fixture"
         })
         if arguments.contains("--progress-demo") { selectedTab = 1 }
         if arguments.contains("--foods-demo") { selectedTab = 2 }
         if arguments.contains("--you-demo") { selectedTab = 3 }
+    }
+
+    private static var demoArguments: [String] {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments
+        #else
+        []
+        #endif
+    }
+
+    var cloudStatusText: String {
+        if isSyncing { return "Syncing" }
+        if needsCloudConfirmation { return "On this device" }
+        return CalorieSyncStatusCopy.text(for: document.syncState)
+    }
+
+    var cloudStatusSymbol: String {
+        CalorieSyncStatusCopy.symbol(for: needsCloudConfirmation ? .localOnly : document.syncState)
     }
 
     var preferredColorScheme: ColorScheme? {
@@ -122,10 +128,17 @@ final class AppModel {
         return bedtimeMinutes / 60
     }
 
-    func load() async {
+    func openJournal() async {
+        guard isLoading, !isOpeningJournal else { return }
+        isOpeningJournal = true
+        defer { isOpeningJournal = false }
+        await load(restoringCloud: true)
+    }
+
+    func load(restoringCloud: Bool = false) async {
         defer { isLoading = false }
         do {
-            let arguments = ProcessInfo.processInfo.arguments
+            let arguments = Self.demoArguments
             if arguments.contains("--recovery-demo") { throw CocoaError(.fileReadCorruptFile) }
             if arguments.contains("--reset-onboarding") {
                 CalorieOnboardingPreferences.reset()
@@ -134,36 +147,28 @@ final class AppModel {
                 document = .starter
                 forceCalorieOnboarding = true
             } else {
+                mayBindCloud = !FileManager.default.fileExists(atPath: store.fileURL.path)
+                if mayBindCloud, restoringCloud {
+                    // A missing journal is a restore, never an instruction to
+                    // delete records remembered by older sync bookkeeping.
+                    try await mirror?.forgetBookkeeping()
+                }
                 document = arguments.contains("--fresh-demo") ? .sample : try await store.load()
             }
             hasLoadedDocument = true
             if arguments.contains("--quick-log-demo") { isQuickLogPresented = true }
+            if restoringCloud, mirror != nil {
+                if mayBindCloud {
+                    isRestoringCloud = true
+                    isLoading = false
+                    await syncNow()
+                    isRestoringCloud = false
+                } else {
+                    Task { await syncNow() }
+                }
+            }
         } catch {
             message = error.localizedDescription
-        }
-    }
-
-    func restoreAccountAndSync() async {
-        let fixtures = ["--fresh-demo", "--onboarding-demo", "--recovery-demo"]
-        guard hasLoadedDocument, !isAccountWorking,
-              !ProcessInfo.processInfo.arguments.contains(where: fixtures.contains) else { return }
-        isAccountWorking = true
-        defer { isAccountWorking = false }
-        await mirror?.account.restore()
-        if account != nil {
-            await finishSignIn()
-        }
-    }
-
-    /// Runs after any sign-in path completes: surface the approval prompt when
-    /// the journal is unbound, flag a foreign binding, otherwise sync.
-    private func finishSignIn() async {
-        if needsAccountApproval {
-            isApprovalPresented = true
-        } else if isBoundToDifferentAccount {
-            accountNotice = "This journal is connected to a different account. Sign in to that account to sync it, or keep using this device journal locally."
-        } else {
-            await syncNow()
         }
     }
 
@@ -380,7 +385,13 @@ final class AppModel {
 
     func prepareImport(_ data: Data) async {
         do {
-            importPreview = try await store.previewImport(data)
+            if let legacy = try? CloudJournalMapper.decode(data) {
+                importPreview = legacy.document
+                legacyImport = legacy
+            } else {
+                importPreview = try await store.previewImport(data)
+                legacyImport = nil
+            }
             isImportConfirmationPresented = true
         } catch {
             message = error.localizedDescription
@@ -389,31 +400,32 @@ final class AppModel {
 
     func confirmImport() async {
         guard let importPreview else { return }
-        let importedAccountIDs = Set(
-            (document.legacyImportedAccountIDs ?? [])
-                + [document.cloudAccountID, account?.userID].compactMap { $0 }
-        )
         do {
-            try await replaceLocalDocument(
-                importPreview,
-                invalidatingLegacyImportMarkersFor: importedAccountIDs
-            )
+            if let legacyImport {
+                // Merge into the latest saved version and keep the iCloud ledger.
+                // A legacy backup can only add history and never signal deletions.
+                try await commitLocalChange { next in
+                    next = CloudJournalMapper.mergeLegacyImport(into: next, cloud: legacyImport)
+                    if mirror != nil { next.syncState = .pending }
+                }
+                self.legacyImport = nil
+                message = "Backup merged into your journal."
+                Task { await syncNow() }
+            } else {
+                try await replaceLocalDocument(importPreview)
+                message = "Calorie journal replaced."
+            }
             self.importPreview = nil
             isImportConfirmationPresented = false
-            message = "Calorie journal replaced."
         } catch {
             saveError = error.localizedDescription
-            message = "Could not prepare the journal replacement. Your current journal was kept."
+            message = "Could not prepare the journal import. Your current journal was kept."
         }
     }
 
     func resetLocalData() async {
-        let importedAccountIDs = Set(
-            (document.legacyImportedAccountIDs ?? [])
-                + [document.cloudAccountID, account?.userID].compactMap { $0 }
-        )
         do {
-            try await replaceLocalDocument(.starter, invalidatingLegacyImportMarkersFor: importedAccountIDs)
+            try await replaceLocalDocument(.starter)
             message = "Local journal reset."
         } catch {
             saveError = error.localizedDescription
@@ -421,287 +433,123 @@ final class AppModel {
         }
     }
 
-    private func replaceLocalDocument(
-        _ replacement: CalorieDocument,
-        invalidatingLegacyImportMarkersFor accountIDs: Set<String> = []
-    ) async throws {
+    private func replaceLocalDocument(_ replacement: CalorieDocument) async throws {
         guard !isReplacingStore else { throw CalorieMirrorError.documentNotLoaded }
         isReplacingStore = true
-        storeGeneration = UUID()
+        invalidateSyncPasses()
         defer { isReplacingStore = false }
         await acquireLocalWrite()
         defer { releaseLocalWrite() }
-        // CAS invalidates old passes without waiting for an app callback.
-        // The replacement flag prevents a new pass entering the reset/save gap.
-        try await invalidateLegacyImportMarkers(for: accountIDs)
-        try await mirror?.runtime.forgetBookkeeping()
-        try await store.save(replacement)
-        document = replacement
-        localMutationRevision += 1
+        // A reset or import must never turn the previous ledger into bulk deletions.
+        try await mirror?.forgetBookkeeping()
+        var next = replacement
+        // Backups carry journal content, and their old ownership and sync status
+        // cannot grant access to another account or claim a successful sync.
+        next.cloudAccountID = document.cloudAccountID
+        next.legacyImportedAccountIDs = document.legacyImportedAccountIDs
+        next.syncState = .localOnly
+        next.lastSyncedAt = nil
+        try await store.save(next)
+        document = next
         hasLoadedDocument = true
         saveError = nil
     }
 
-    private func invalidateLegacyImportMarkers(for accountIDs: Set<String>) async throws {
-        for userID in accountIDs {
-            let marker = await legacyImportMarkerURL(for: userID)
-            if FileManager.default.fileExists(atPath: marker.path) {
-                try FileManager.default.removeItem(at: marker)
-            }
-            guard !userID.isEmpty,
-                  userID.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" })
-            else { continue }
-            let legacyMarker = marker.deletingLastPathComponent()
-                .appending(path: "legacy-import-\(userID).done")
-            if FileManager.default.fileExists(atPath: legacyMarker.path) {
-                try FileManager.default.removeItem(at: legacyMarker)
-            }
-        }
-    }
-
-    func connectExistingAccount() async {
-        guard !isAccountWorking else { return }
-        invalidateSyncPasses()
-        accountNotice = nil
-        isAccountWorking = true
-        defer { isAccountWorking = false }
-        await accountModel?.connect()
-        if account != nil {
-            accountNotice = CalorieAccountCopy.existingAccountConnected
-            await finishSignIn()
-        } else if let error = accountModel?.errorMessage {
-            message = "\(error) Try connecting your existing journal again."
-        }
-    }
-
-    /// Called by the Sign in with Apple button after `accountModel` finished
-    /// the credential exchange (it links Apple to an existing session itself).
-    func finishAppleSignIn() async {
-        guard account != nil else {
-            if let error = accountModel?.errorMessage { message = "\(error) Try Apple sign-in again. Your device journal has not changed." }
-            return
-        }
-        invalidateSyncPasses()
-        isAccountWorking = true
-        defer { isAccountWorking = false }
-        await finishSignIn()
-    }
-
-    /// Binds this journal to the signed-in account and lets the mirror run.
-    /// Records merge per-entity afterwards — the newest version of each record
-    /// wins — so unlike the retired journal-choice sheet there is nothing to
-    /// pick between.
-    func approveCloudAccount() async {
-        guard let mirror, account != nil, !isAccountWorking else { return }
-        invalidateSyncPasses()
-        isAccountWorking = true
-        defer { isAccountWorking = false }
-        // Tracks whether the journal itself durably claimed the account, so a
-        // later failure cannot claim the journal is unchanged when it is not.
-        var ownerCommitted = false
-        do {
-            // Approve against the server-verified session, not the cached one
-            // the views display — the two can diverge across a sign-out race.
-            guard let verified = try await mirror.identity.verifiedSyncAccount() else {
-                accountNotice = "Sign in again to connect this journal."
-                return
-            }
-            guard verified.userID == account?.userID else {
-                throw PersonalIdentityError.sessionChanged
-            }
-            // Read-only checks first: a conflicting runtime owner, a foreign
-            // document owner, or unreadable bookkeeping must all fail before
-            // the document is touched.
-            if let bound = try await mirror.runtime.boundOwnerID(), bound != verified.userID {
-                throw PersonalSyncOwnershipError.differentAccount
-            }
-            if let owner = document.cloudAccountID, owner != verified.userID {
-                throw PersonalSyncOwnershipError.differentAccount
-            }
-            try await commitLocalChange { next in
-                // The session and both owners can change while this call waits
-                // on the write lock — recheck all three inside it, before the
-                // durable owner claim is saved.
-                try await mirror.identity.requireCurrentAccount(verified)
-                if let bound = try await mirror.runtime.boundOwnerID(), bound != verified.userID {
-                    throw PersonalSyncOwnershipError.differentAccount
-                }
-                if let owner = next.cloudAccountID, owner != verified.userID {
-                    throw PersonalSyncOwnershipError.differentAccount
-                }
-                next.cloudAccountID = verified.userID
-                if next.syncState == .conflict { next.syncState = .pending }
-            }
-            ownerCommitted = true
-            try await mirror.runtime.bindOwner(verified.userID)
-            isApprovalPresented = false
-            accountNotice = "Journal connected. Your records now merge privately across iCloud and Significant Hobbies."
-            await syncNow()
-        } catch PersonalSyncOwnershipError.differentAccount {
-            accountNotice = "This connection is already approved under a different account. Sign in to that account to sync."
-        } catch {
-            message = ownerCommitted
-                ? "Journal connected on this device, but the sync approval could not be saved. Connect again to finish."
-                : "Could not connect this journal to your account. Your local journal is unchanged."
-        }
-    }
-
-    func deferApproval() {
-        isApprovalPresented = false
-        accountNotice = "Your journal is unchanged. Connect it whenever you are ready."
-    }
-
-    func signOut() async {
-        guard !isAccountWorking else { return }
-        invalidateSyncPasses()
-        isAccountWorking = true
-        await mirror?.account.signOut()
-        syncRequestedAfterMutation = false
-        _ = try? await commitLocalChange { $0.syncState = .localOnly }
-        isAccountWorking = false
-        accountNotice = "Signed out. This device journal is still here."
-    }
-
-    func deleteCloudAccount() async {
-        guard !isAccountWorking else { return }
-        // The mirror contract cannot enumerate unknown remote records or
-        // provide an authoritative account-wide delete. Local tombstones are
-        // therefore insufficient: refusing here preserves the session,
-        // owner binding, journal, and retry bookkeeping instead of claiming a
-        // deletion that may leave remote data behind.
-        message = "Cloud account deletion is unavailable until an authoritative remote deletion is supported. Your journal and account are unchanged."
-    }
-
-    func syncNow(forceRefresh _: Bool = true) async {
-        guard let mirror, hasLoadedDocument, !isReplacingStore else { return }
+    func syncNow(confirmExistingJournal: Bool = false) async {
+        guard let mirror, cloudAccessEnabled, hasLoadedDocument, !isReplacingStore else { return }
         guard !isSyncing, activeLocalMutations == 0 else {
             syncRequestedAfterMutation = true
             return
         }
         isSyncing = true
-        let generation = storeGeneration
-        var pass: MirrorPass?
-        var outcome: MirrorRuntime.Outcome?
+        defer {
+            isSyncing = false
+            if cloudAccessEnabled, activeLocalMutations == 0, syncRequestedAfterMutation {
+                syncRequestedAfterMutation = false
+                Task { await syncNow() }
+            }
+        }
+        let pass = makeMirrorPass()
         do {
-            try await importLegacyJournalIfNeeded(generation: generation)
-            let verified = try? await mirror.identity.verifiedSyncAccount()
-            let activePass = makeMirrorPass(account: verified)
-            pass = activePass
-            outcome = try await mirror.runtime.synchronize(
-                records: { try await self.mirrorRecords(for: activePass) },
-                validateLocalSnapshot: { try await self.validateMirrorPass(activePass, transportID: $0) },
-                apply: { try await self.commitMirrorRecords($0, pass: activePass) }
+            if confirmExistingJournal {
+                try await mirror.repullAll()
+            }
+            try await cloudOwner?.prepare(mayBind: mayBindCloud || confirmExistingJournal)
+            guard pass.generation == storeGeneration else { return }
+            needsCloudConfirmation = false
+            cloudNotice = nil
+
+            let outcome = try await mirror.synchronize(
+                records: { try await self.mirrorRecords(for: pass) },
+                validateLocalSnapshot: { _ in try await self.validateMirrorPass(pass) },
+                apply: { try await self.commitMirrorRecords($0, pass: pass) }
             )
+            try await saveSyncOutcome(outcome, pass: pass)
+        } catch CalorieCloudOwner.AccessError.confirmationRequired {
+            guard pass.generation == storeGeneration else { return }
+            needsCloudConfirmation = true
+            cloudNotice = nil
+        } catch CalorieMirrorError.documentNotLoaded {
+            // A newer local write or a locked journal already superseded this pass.
         } catch {
-            // A failed import or a thrown pass is not a sync receipt: the
-            // outcome stays nil and is recorded honestly below.
-            outcome = nil
-        }
-        await recordSyncOutcome(outcome, pass: pass, generation: generation)
-        isSyncing = false
-        if account != nil, activeLocalMutations == 0, syncRequestedAfterMutation {
-            syncRequestedAfterMutation = false
-            await syncNow()
+            guard pass.generation == storeGeneration else { return }
+            cloudNotice = (error as? CalorieCloudOwner.AccessError)?.localizedDescription
+                ?? "Couldn’t finish iCloud sync. Your journal is available on this iPhone."
+            try? await setSyncState(.failed, generation: pass.generation)
         }
     }
 
-    private func invalidateSyncPasses() {
-        storeGeneration = UUID()
+    private func saveSyncOutcome(_ outcome: MirrorRuntime.Outcome, pass: MirrorPass) async throws {
+        // A stale pass cannot write a failure or a receipt over a newer journal.
+        try validatePassSnapshot(pass)
+        guard outcome.isComplete else {
+            cloudNotice = "Couldn’t finish iCloud sync. Your journal is available on this iPhone."
+            try await setSyncState(.failed, generation: pass.generation)
+            return
+        }
+        try await commitLocalChange { next in
+            try await validateMirrorPassLocked(pass)
+            next.syncState = .synced
+            next.lastSyncedAt = outcome.completedAt
+        }
     }
 
-    func refreshFromCloud() async {
-        guard !isLoading, account != nil else { return }
-        await syncNow(forceRefresh: false)
-    }
-
-    /// Import completion is saved with the journal itself. A crash or failure
-    /// writing the compatibility marker cannot replay deleted imported entries.
-    private func importLegacyJournalIfNeeded(generation: UUID) async throws {
-        guard let legacyJournal, let mirror else { return }
-        guard !isReplacingStore, generation == storeGeneration else {
-            throw CalorieMirrorError.documentNotLoaded
-        }
-        guard let verified = try await mirror.identity.verifiedSyncAccount(),
-              document.cloudAccountID == verified.userID else { return }
-        guard !(document.legacyImportedAccountIDs ?? []).contains(verified.userID) else { return }
-        let marker = await legacyImportMarkerURL(for: verified.userID)
-        let alreadyImported = FileManager.default.fileExists(atPath: marker.path)
-            || legacyImportCompatMarkerExists(for: verified.userID, marker: marker)
-        let snapshot = alreadyImported ? nil : try CloudJournalMapper.decode(await legacyJournal.cloudExport())
-        guard !isReplacingStore, generation == storeGeneration else {
-            throw CalorieMirrorError.documentNotLoaded
-        }
+    private func setSyncState(_ state: SyncState, generation: UUID) async throws {
+        guard document.syncState != state else { return }
         try await commitLocalChange { next in
             guard !isReplacingStore, generation == storeGeneration else {
                 throw CalorieMirrorError.documentNotLoaded
             }
-            try await mirror.identity.requireCurrentAccount(verified)
-            guard next.cloudAccountID == verified.userID else {
-                throw PersonalSyncOwnershipError.differentAccount
+            next.syncState = state
+        }
+    }
+
+    func continueWhileRestoring() {
+        isRestoringCloud = false
+    }
+
+    func setCloudAccess(_ enabled: Bool) {
+        guard enabled != cloudAccessEnabled else { return }
+        cloudAccessEnabled = enabled
+        if enabled {
+            if useCloudKit, mirror == nil {
+                let cloud = CalorieCloudSync(directory: store.fileURL.deletingLastPathComponent())
+                mirror = cloud.runtime
+                cloudOwner = cloud.owner
             }
-            guard !(next.legacyImportedAccountIDs ?? []).contains(verified.userID) else { return }
-            if let snapshot { next = CloudJournalMapper.mergeLegacyImport(into: next, cloud: snapshot) }
-            next.legacyImportedAccountIDs = (next.legacyImportedAccountIDs ?? []) + [verified.userID]
+        } else {
+            invalidateSyncPasses()
         }
-        guard !isReplacingStore, generation == storeGeneration else { return }
-        // Older builds read this marker. The document receipt above is the
-        // authority for this build, so failure here cannot trigger re-import.
-        try? FileManager.default.createDirectory(
-            at: marker.deletingLastPathComponent(), withIntermediateDirectories: true
-        )
-        try? Data("{}".utf8).write(to: marker, options: .atomic)
     }
 
-    /// Marker names are a hash of the account ID, never the raw ID — an ID
-    /// containing path separators must not be able to write outside the
-    /// journal directory. Markers written by older builds with the raw ID in
-    /// the filename are still honoured, but only for IDs that could not have
-    /// traversed the path in the first place.
-    private func legacyImportMarkerURL(for userID: String) async -> URL {
-        let key = SHA256.hash(data: Data(userID.utf8)).map { String(format: "%02x", $0) }.joined()
-        return store.fileURL
-            .deletingLastPathComponent()
-            .appending(path: "legacy-import-\(key).done")
+    func invalidateSyncPasses() {
+        storeGeneration = UUID()
+        syncRequestedAfterMutation = false
     }
 
-    private func legacyImportCompatMarkerExists(for userID: String, marker: URL) -> Bool {
-        guard !userID.isEmpty,
-              userID.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" })
-        else { return false }
-        let legacy = marker.deletingLastPathComponent()
-            .appending(path: "legacy-import-\(userID).done")
-        return FileManager.default.fileExists(atPath: legacy.path)
-    }
-
-    private func recordSyncOutcome(_ outcome: MirrorRuntime.Outcome?, pass: MirrorPass?, generation: UUID) async {
-        pendingSyncCount = (try? await mirror?.runtime.unpushedCount(
-            transportID: "hub",
-            records: mirrorRecords()
-        )) ?? pendingSyncCount
-        do {
-            try await commitLocalChange {
-                guard !isReplacingStore, generation == storeGeneration else {
-                    throw CalorieMirrorError.documentNotLoaded
-                }
-                if let pass {
-                    pass.transportID = outcome?.transports.contains { $0.transportID == "hub" && $0.failure == nil } == true ? "hub" : "cloudkit"
-                    try await validateMirrorPassLocked(pass)
-                }
-            if account == nil {
-                $0.syncState = .localOnly
-            } else if let outcome, outcome.isComplete {
-                $0.syncState = pendingSyncCount > 0 ? .pending : .synced
-                // Only a fully completed pass is a sync receipt; a nil or
-                // partial outcome keeps the last genuine success timestamp.
-                $0.lastSyncedAt = outcome.completedAt
-            } else {
-                $0.syncState = .failed
-            }
-        }
-        } catch {
-            saveError = error.localizedDescription
-            message = "Sync status could not be saved. Your journal was preserved; retry sync."
-        }
+    func refreshFromCloud() async {
+        guard !isLoading else { return }
+        await syncNow()
     }
 
     // MARK: - Mirror records
@@ -721,8 +569,7 @@ final class AppModel {
 
     /// The document's syncable set as canonical records: every entity plus a
     /// tombstone for any stamped record that left the document. Entity payloads
-    /// are the exact local JSON with `recordType` injected — the same bytes go
-    /// to CloudKit and the Hub.
+    /// are the existing CloudKit payloads with `recordType` injected.
     func mirrorRecords(from supplied: CalorieDocument? = nil) async throws -> [MirrorRecord] {
         let doc = supplied ?? document
         var records: [MirrorRecord] = []
@@ -750,17 +597,20 @@ final class AppModel {
         records.append(try await makeRecord(
             name: "profile-\(CalorieMirrorNaming.profileID)",
             entity: doc.profile,
-            recordType: "profile"
+            recordType: "profile",
+            isDefault: doc.profile == Profile()
         ))
         records.append(try await makeRecord(
             name: "cyclecontext-\(CalorieMirrorNaming.cycleContextID)",
             entity: doc.cycle,
-            recordType: "cycleContext"
+            recordType: "cycleContext",
+            isDefault: doc.cycle == CycleContext()
         ))
         records.append(try await makeRecord(
             name: "theme-\(CalorieMirrorNaming.themeID)",
             entity: MirrorThemePayload(theme: doc.theme),
-            recordType: "theme"
+            recordType: "theme",
+            isDefault: doc.theme == .dark
         ))
         for (key, note) in doc.dailyNotes {
             records.append(try await makeRecord(
@@ -770,7 +620,7 @@ final class AppModel {
             ))
         }
         let live = Set(records.map(\.name))
-        for name in try await mirror?.runtime.knownRecordNames() ?? [] where !live.contains(name) {
+        for name in try await mirror?.knownRecordNames() ?? [] where !live.contains(name) {
             records.append(MirrorRecord(name: name, modifiedAt: .now, payload: nil, appendOnly: false))
         }
         return records
@@ -779,7 +629,8 @@ final class AppModel {
     private func makeRecord<Entity: Encodable>(
         name: String,
         entity: Entity,
-        recordType: String
+        recordType: String,
+        isDefault: Bool = false
     ) async throws -> MirrorRecord {
         let object = try JSONSerialization.jsonObject(with: Self.recordEncoder.encode(entity))
         guard var fields = object as? [String: Any] else {
@@ -787,17 +638,15 @@ final class AppModel {
         }
         fields["recordType"] = recordType
         let payload = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
-        let stamp = try await mirror?.runtime.stamp(for: name)
-        let modifiedAt = stamp?.fingerprint == MirrorLedger.fingerprint(of: payload)
-            ? stamp?.modifiedAt ?? .now
-            : .now
-        return MirrorRecord(name: name, modifiedAt: modifiedAt, payload: payload, appendOnly: false)
-    }
-
-    private func allTombstoneRecords() async throws -> [MirrorRecord] {
-        try await mirrorRecords().map {
-            MirrorRecord(name: $0.name, modifiedAt: .now, payload: nil, appendOnly: false)
+        let stamp = try await mirror?.stamp(for: name)
+        // Unconfigured fields on a fresh install yield to saved iCloud settings.
+        let modifiedAt: Date
+        if let stamp, stamp.fingerprint == MirrorLedger.fingerprint(of: payload) {
+            modifiedAt = stamp.modifiedAt
+        } else {
+            modifiedAt = isDefault && stamp == nil ? .distantPast : .now
         }
+        return MirrorRecord(name: name, modifiedAt: modifiedAt, payload: payload, appendOnly: false)
     }
 
     /// Commits pulled winners into the local document. Throwing leaves the
@@ -821,7 +670,6 @@ final class AppModel {
         guard changed else { return }
         try await store.save(next)
         document = next
-        localMutationRevision += 1
         if let pass {
             pass.expected = document
             try await validateMirrorPassLocked(pass)
@@ -882,17 +730,14 @@ final class AppModel {
     final class MirrorPass {
         var expected: CalorieDocument
         let generation: UUID
-        let account: PersonalSyncAccount?
-        var transportID = "cloudkit"
-        init(document: CalorieDocument, generation: UUID, account: PersonalSyncAccount?) {
+        init(document: CalorieDocument, generation: UUID) {
             expected = document
             self.generation = generation
-            self.account = account
         }
     }
 
-    func makeMirrorPass(account: PersonalSyncAccount? = nil) -> MirrorPass {
-        MirrorPass(document: document, generation: storeGeneration, account: account)
+    func makeMirrorPass() -> MirrorPass {
+        MirrorPass(document: document, generation: storeGeneration)
     }
 
     private func mirrorRecords(for pass: MirrorPass) async throws -> [MirrorRecord] {
@@ -903,23 +748,19 @@ final class AppModel {
         return try await mirrorRecords(from: pass.expected)
     }
 
-    private func validateMirrorPass(_ pass: MirrorPass, transportID: String) async throws {
+    private func validateMirrorPass(_ pass: MirrorPass) async throws {
         await acquireLocalWrite()
         defer { releaseLocalWrite() }
-        pass.transportID = transportID
         try await validateMirrorPassLocked(pass)
     }
 
     private func validateMirrorPassLocked(_ pass: MirrorPass) async throws {
-        guard !isReplacingStore, pass.generation == storeGeneration, document == pass.expected else {
-            throw CalorieMirrorError.documentNotLoaded
-        }
-        if pass.transportID == "hub" {
-            guard let verified = pass.account, let mirror, document.cloudAccountID == verified.userID else {
-                throw PersonalSyncOwnershipError.differentAccount
-            }
-            try await mirror.identity.requireCurrentAccount(verified)
-        }
+        try validatePassSnapshot(pass)
+        try await cloudOwner?.prepare(mayBind: false)
+        try validatePassSnapshot(pass)
+    }
+
+    private func validatePassSnapshot(_ pass: MirrorPass) throws {
         guard !isReplacingStore, pass.generation == storeGeneration, document == pass.expected else {
             throw CalorieMirrorError.documentNotLoaded
         }
@@ -1091,7 +932,6 @@ final class AppModel {
         try await operation(&next)
         try await store.save(next)
         document = next
-        localMutationRevision += 1
         return previous
     }
 
@@ -1111,14 +951,13 @@ final class AppModel {
         do {
             var next = document
             try operation(&next)
-            if account != nil { next.syncState = .pending }
+            if mirror != nil, cloudAccessEnabled { next.syncState = .pending }
             try await store.save(next)
             document = next
-            localMutationRevision += 1
             hasLoadedDocument = true
             succeeded = true
             saveError = nil
-            shouldRequestSync = account != nil
+            shouldRequestSync = mirror != nil && cloudAccessEnabled
         } catch {
             saveError = error.localizedDescription
             message = error.localizedDescription
@@ -1135,29 +974,6 @@ final class AppModel {
             syncRequestedAfterMutation = false
             Task { await syncNow() }
         }
-    }
-
-    private static func makeMirrorConnection() -> PersonalMirrorConnection? {
-        let defaults = UserDefaults.standard
-        let key = "personal-platform-device-id"
-        let deviceId = defaults.string(forKey: key) ?? UUID().uuidString.lowercased()
-        defaults.set(deviceId, forKey: key)
-        return try? PersonalMirrorConnection(
-            domain: .calorie,
-            keychainService: "com.significanthobbies.calorie.session",
-            supportDirectory: FileManager.default
-                .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appending(path: "Calorie", directoryHint: .isDirectory),
-            deviceId: deviceId,
-            callbackScheme: "calorie",
-            cloudKitContainer: "iCloud.com.significanthobbies.calorie",
-            appendOnly: { _ in false },
-            // The committed document owns the Hub binding. Until it is bound to
-            // the verified account the Hub leg stays quiet; CloudKit still syncs.
-            accountGate: { verified in
-                (try? await CalorieStore().load())?.cloudAccountID == verified.userID
-            }
-        )
     }
 }
 

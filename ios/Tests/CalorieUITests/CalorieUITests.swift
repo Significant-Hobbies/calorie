@@ -4,6 +4,15 @@ import XCTest
 final class CalorieUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
 
+    func testSignedOutLaunchRequiresAppleSignIn() {
+        let app = XCUIApplication()
+        app.launch()
+
+        XCTAssertTrue(app.buttons["account-sign-in-with-apple"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Your food journal")).firstMatch.exists)
+        XCTAssertFalse(app.tabBars.firstMatch.exists)
+    }
+
     func testUnreadJournalOffersRecoveryWithoutAnEmptyEditableJournal() {
         let app = XCUIApplication()
         app.launchArguments = ["--recovery-demo"]
