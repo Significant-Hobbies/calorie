@@ -8,7 +8,7 @@ TestFlight testing on 2026-08-23.
 - Name: Calorie
 - Bundle ID: `com.significanthobbies.calorie`
 - Version: `1.0.0`
-- Build: `8`
+- Build: `15`
 - SKU: `calorie-ios-1`
 - Primary language: English (U.S.)
 - Category: Health & Fitness
@@ -30,7 +30,7 @@ Calorie is a small, private food journal for the moments right after you eat. Re
 
 Daily targets can be entered manually or estimated with a published equation profile. Every timing suggestion names its recorded inputs and rule, and clearly remains an estimate—not medical advice.
 
-Logging works locally without an account. Optional Sign in with Apple privately syncs supported food, water, weight, and routine records across devices, with an explicit preview before combining anything already saved. Review days and weeks, meal timing, trends, familiar and custom foods, and export your journal whenever you choose.
+Sign in with Apple opens the journal. Logging works offline, and the private iCloud database syncs journal entries, notes, and preferences across the owner’s devices. Review days and weeks, meal timing, trends, familiar and custom foods, and export your journal whenever you choose.
 
 **Keywords**
 food journal,calories,protein,macros,nutrition,meal log,water,timing,weight
@@ -44,14 +44,11 @@ food journal,calories,protein,macros,nutrition,meal log,water,timing,weight
 
 - Tracking: none
 - Third-party advertising: none
-- Local nutrition and routine data: remains on device in local-only mode
-- Optional cloud mode: account identifier, name, email or Apple relay address, nutrition journal, water, weight, and routine check-ins are linked to the account for app functionality
+- Apple sign-in identifier: stored in the device Keychain for journal access
+- Journal data: stored on the device and synced to the user’s private iCloud database
 - Sign in with Apple: uses Apple's stable provider identifier; email equality is not used for account ownership
 - Medication routines: names and daily boolean check-ins only; no dosage or medical advice
-- App Store Connect draft: disclose name, email address, user ID, Health,
-  Fitness, and Other User Content as linked to the user and used only for
-  optional app functionality; confirm against the current questionnaire before
-  TestFlight review
+- Confirm the current App Store Connect privacy questionnaire before public App Review.
 - IDFA: not used
 
 ## Age rating draft
@@ -76,7 +73,7 @@ Confirm the rating produced by App Store Connect's current questionnaire.
 
 ## Review notes draft
 
-The app can be used without an account. A fresh journal contains reusable food templates but no fabricated personal meals, water, weight, routines, or notes. Sign in with Apple is the primary optional sync action. People who previously connected with Google can choose **Reopen account with Google**, authenticate once, and then choose account, device, or merge. Medication is limited to user-named routines and a daily checkbox; the app does not store dosage or provide medication guidance.
+Sign in with Apple is required. A fresh journal contains reusable food templates and starts with an empty personal log. Private iCloud sync resumes after the journal opens. Medication is limited to user-named routines and a daily checkbox; the app does not store dosage or provide medication guidance.
 
 ## Screenshots and release
 
