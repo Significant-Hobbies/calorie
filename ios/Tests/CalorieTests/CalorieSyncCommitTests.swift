@@ -238,7 +238,7 @@ final class CalorieSyncCommitTests: XCTestCase {
         let profileData = try encoder.encode(profile)
         await f.transport.setRemote([
             MirrorRecord(name: profileName, modifiedAt: .now.addingTimeInterval(-86400), payload: profileData),
-            MirrorRecord(name: "theme-\(CalorieMirrorNaming.themeID)", modifiedAt: .now.addingTimeInterval(-86400), payload: Data(#"{"theme":"light","recordType":"theme"}"#.utf8)),
+            MirrorRecord(name: "theme-\(CalorieMirrorNaming.themeID)", modifiedAt: .now.addingTimeInterval(-86400), payload: Data(#"{"theme":"Light","recordType":"theme"}"#.utf8)),
             MirrorRecord(name: "note-\(date)", modifiedAt: .now.addingTimeInterval(-86400), payload: Data(#"{"date":"2026-10-04","text":"A note","recordType":"dailyNote"}"#.utf8))
         ])
         await f.model.openJournal()
@@ -252,7 +252,7 @@ final class CalorieSyncCommitTests: XCTestCase {
     func testUpgradeRequiresConfirmationAndRejectsAChangediCloudOwner() async throws {
         let f = try CommitFixture(verifyCloudOwner: true)
         defer { f.cleanup() }
-        let water = WaterEntry(timestamp: .now, millilitres: 250)
+        let water = WaterEntry(timestamp: Date(timeIntervalSince1970: 1_790_000_000), millilitres: 250)
         var previous = CalorieDocument(waterEntries: [water])
         previous.cloudAccountID = "old-owner"
         try await f.store.save(previous)
