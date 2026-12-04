@@ -484,19 +484,7 @@ final class AppModel {
                 validateLocalSnapshot: { _ in try await self.validateMirrorPass(pass) },
                 apply: { try await self.commitMirrorRecords($0, pass: pass) }
             )
-            guard pass.generation == storeGeneration else { return }
-            if outcome.isComplete {
-                try await commitLocalChange { next in
-                    try await validateMirrorPassLocked(pass)
-                    next.syncState = .synced
-                    next.lastSyncedAt = outcome.completedAt
-                }
-            } else {
-                // A stale pass cannot write a failure or a receipt over a newer journal.
-                try validatePassSnapshot(pass)
-                cloudNotice = "Couldn’t finish iCloud sync. Your journal is available on this iPhone."
-                try await setSyncState(.failed, generation: pass.generation)
-            }
+            try await saveSyncOutcome(outcome, pass: pass)
         } catch CalorieCloudOwner.AccessError.confirmationRequired {
             guard pass.generation == storeGeneration else { return }
             needsCloudConfirmation = true
@@ -508,6 +496,21 @@ final class AppModel {
             cloudNotice = (error as? CalorieCloudOwner.AccessError)?.localizedDescription
                 ?? "Couldn’t finish iCloud sync. Your journal is available on this iPhone."
             try? await setSyncState(.failed, generation: pass.generation)
+        }
+    }
+
+    private func saveSyncOutcome(_ outcome: MirrorRuntime.Outcome, pass: MirrorPass) async throws {
+        // A stale pass cannot write a failure or a receipt over a newer journal.
+        try validatePassSnapshot(pass)
+        guard outcome.isComplete else {
+            cloudNotice = "Couldn’t finish iCloud sync. Your journal is available on this iPhone."
+            try await setSyncState(.failed, generation: pass.generation)
+            return
+        }
+        try await commitLocalChange { next in
+            try await validateMirrorPassLocked(pass)
+            next.syncState = .synced
+            next.lastSyncedAt = outcome.completedAt
         }
     }
 
