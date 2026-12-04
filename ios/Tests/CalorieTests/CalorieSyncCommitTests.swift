@@ -314,7 +314,7 @@ final class CalorieSyncCommitTests: XCTestCase {
 
         let merged = try await store.load()
         XCTAssertEqual(merged.waterEntries.filter { $0.millilitres == 350 }.count, 1)
-        XCTAssertTrue(merged.foodEntries.contains { $0.foodName == "Legacy oats" })
+        XCTAssertTrue(merged.foods.contains { $0.name == "Legacy oats" })
         await model.prepareImport(data)
         await model.confirmImport()
         let replayed = try await store.load()
