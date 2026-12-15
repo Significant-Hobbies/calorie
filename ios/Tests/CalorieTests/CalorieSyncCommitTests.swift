@@ -277,6 +277,28 @@ final class CalorieSyncCommitTests: XCTestCase {
         XCTAssertEqual(f.model.document.waterEntries, [water])
         let remoteAfter = await f.transport.remoteRecords()
         XCTAssertEqual(remoteAfter, remote)
+
+        await f.model.addWater(300)
+        XCTAssertEqual(f.model.document.waterEntries.count, 2)
+        XCTAssertEqual(f.model.document.syncState, .failed)
+        XCTAssertFalse(f.model.isSyncing)
+
+        await f.currentOwner.setID("initial-icloud-owner")
+        await f.model.refreshFromCloud()
+        XCTAssertEqual(f.model.document.syncState, .synced)
+        let resumed = await f.transport.remoteRecords()
+        XCTAssertEqual(resumed.filter { $0.name.hasPrefix("water-") }.count, 2)
+    }
+
+    func testOpeningLocallyInvalidatesAnOutstandingRestore() async throws {
+        let f = try CommitFixture(verifyCloudOwner: true)
+        defer { f.cleanup() }
+        let model = f.model
+        await f.transport.onPull { await model.continueWhileRestoring() }
+        await model.openJournal()
+        XCTAssertFalse(model.isRestoringCloud)
+        XCTAssertTrue(model.hasLoadedDocument)
+        XCTAssertNil(model.document.lastSyncedAt)
     }
 
     func testOwnerChangeDuringPullCannotCommitOrPush() async throws {

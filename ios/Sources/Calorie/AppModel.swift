@@ -39,6 +39,10 @@ final class AppModel {
     private var syncRequestedAfterMutation = false
     private var mayBindCloud = false
     private var cloudAccessEnabled: Bool
+    private var pausedForCloudOwner = false
+    private var canScheduleSync: Bool {
+        mirror != nil && cloudAccessEnabled && !pausedForCloudOwner
+    }
     private(set) var legacyImport: CloudJournalSnapshot?
 
     init(
@@ -476,6 +480,7 @@ final class AppModel {
             }
             try await cloudOwner?.prepare(mayBind: mayBindCloud || confirmExistingJournal)
             guard pass.generation == storeGeneration else { return }
+            pausedForCloudOwner = false
             needsCloudConfirmation = false
             cloudNotice = nil
 
@@ -493,6 +498,15 @@ final class AppModel {
             // A newer local write or a locked journal already superseded this pass.
         } catch {
             guard pass.generation == storeGeneration else { return }
+            if let ownerError = error as? CalorieCloudOwner.AccessError {
+                switch ownerError {
+                case .differentAccount, .noAccount:
+                    pausedForCloudOwner = true
+                    syncRequestedAfterMutation = false
+                case .confirmationRequired:
+                    break
+                }
+            }
             cloudNotice = (error as? CalorieCloudOwner.AccessError)?.localizedDescription
                 ?? "Couldn’t finish iCloud sync. Your journal is available on this iPhone."
             try? await setSyncState(.failed, generation: pass.generation)
@@ -525,6 +539,8 @@ final class AppModel {
     }
 
     func continueWhileRestoring() {
+        guard isRestoringCloud else { return }
+        invalidateSyncPasses()
         isRestoringCloud = false
     }
 
@@ -951,13 +967,13 @@ final class AppModel {
         do {
             var next = document
             try operation(&next)
-            if mirror != nil, cloudAccessEnabled { next.syncState = .pending }
+            if canScheduleSync { next.syncState = .pending }
             try await store.save(next)
             document = next
             hasLoadedDocument = true
             succeeded = true
             saveError = nil
-            shouldRequestSync = mirror != nil && cloudAccessEnabled
+            shouldRequestSync = canScheduleSync
         } catch {
             saveError = error.localizedDescription
             message = error.localizedDescription
