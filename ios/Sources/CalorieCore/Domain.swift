@@ -330,9 +330,9 @@ public struct CalorieDocument: Codable, Equatable, Sendable {
     public var theme: AppTheme
     public var syncState: SyncState
     public var lastSyncedAt: Date?
-    /// Stable identity that explicitly adopted this journal; nil requires a choice.
+    /// Legacy account metadata retained when opening or exporting old journals.
     public var cloudAccountID: String? = nil
-    /// Legacy-import completion shares the atomic save with imported content.
+    /// Legacy import receipts for compatibility with an older build.
     public var legacyImportedAccountIDs: [String]? = nil
 
     public init(

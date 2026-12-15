@@ -78,7 +78,7 @@ final class CalorieLocalSaveTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let journalURL = root.appending(path: "journal.json")
         let metricsURL = root.appending(path: "interaction-metrics-v1.json")
-        let model = AppModel(store: CalorieStore(fileURL: journalURL), mirror: nil, legacyJournal: nil)
+        let model = AppModel(store: CalorieStore(fileURL: journalURL))
         await model.load()
 
         let food = Food(name: "Synthetic bowl", servingName: "1 bowl",
@@ -153,8 +153,6 @@ final class CalorieLocalSaveTests: XCTestCase {
         let store = CalorieStore(fileURL: root.appending(path: "journal.json"))
         let model = AppModel(
             store: store,
-            mirror: nil,
-            legacyJournal: nil,
             interactionMetrics: LocalInteractionMetricsStore(fileURL: blocker.appending(path: "metrics.json"))
         )
         await model.load()
@@ -258,21 +256,18 @@ final class CalorieLocalSaveTests: XCTestCase {
         XCTAssertEqual(reloaded.waterEntries.count, 1)
     }
 
-    func testLocalLoadDoesNotCallOptionalAccountService() async throws {
+    func testLocalLoadCanOpenWithoutiCloud() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let model = AppModel(
             store: CalorieStore(fileURL: root.appending(path: "journal.json")),
-            mirror: nil,
-            legacyJournal: nil,
             interactionMetrics: LocalInteractionMetricsStore(fileURL: root.appending(path: "interaction-metrics.json"))
         )
         await model.load()
         XCTAssertTrue(model.hasLoadedDocument)
         XCTAssertFalse(model.isLoading)
-        XCTAssertNil(model.account)
-        await model.restoreAccountAndSync()
-        XCTAssertNil(model.account, "A local-only journal never reaches an account service")
+        await model.syncNow()
+        XCTAssertEqual(model.document.syncState, .localOnly)
     }
 
     func testBackdatedOneOffEditUpdatesNutrientsAndSurvivesReload() async throws {
@@ -300,8 +295,6 @@ final class CalorieLocalSaveTests: XCTestCase {
     private func makeModel(store: CalorieStore, root: URL) -> AppModel {
         AppModel(
             store: store,
-            mirror: nil,
-            legacyJournal: nil,
             interactionMetrics: LocalInteractionMetricsStore(fileURL: metricsURL(root))
         )
     }

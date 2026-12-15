@@ -1,3 +1,5 @@
+import AuthenticationServices
+import CloudKit
 import CalorieCore
 import SaaSMakerUI
 import SwiftUI
@@ -6,53 +8,101 @@ import SwiftUI
 struct CalorieApp: App {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @State private var access = CalorieAccountAccess()
     #if DEBUG
     private let fixture: PersistentJournalFixture?
     @State private var model: AppModel
+    private let isDemo: Bool
 
     init() {
         let fixture = PersistentJournalFixture.fromLaunchArguments()
         self.fixture = fixture
-        _model = State(initialValue: fixture?.makeModel() ?? AppModel())
+        let demoFlags = ["--fresh-demo", "--onboarding-demo", "--recovery-demo"]
+        let isDemo = ProcessInfo.processInfo.arguments.contains(where: demoFlags.contains)
+        self.isDemo = isDemo
+        _model = State(initialValue: fixture?.makeModel() ?? (isDemo ? AppModel() : AppModel(useCloudKit: true)))
     }
     #else
-    @State private var model = AppModel()
+    @State private var model = AppModel(useCloudKit: true)
     #endif
 
     var body: some Scene {
         WindowGroup {
-            journalView
+            content
                 .smTheme(CaloriePalette.theme(for: model.preferredColorScheme ?? colorScheme))
                 .environment(model)
-                .preferredColorScheme(model.preferredColorScheme)
+                .preferredColorScheme(isAuthorized ? model.preferredColorScheme : nil)
                 .task {
-                    #if DEBUG
-                    guard fixture?.isCleanup != true else { return }
-                    #endif
-                    await model.load()
-                    await model.restoreAccountAndSync()
+                    guard !isFixture else { return }
+                    await access.refresh()
                 }
                 .onChange(of: scenePhase) { _, phase in
-                    #if DEBUG
-                    guard fixture?.isCleanup != true else { return }
-                    #endif
-                    guard phase == .active else { return }
+                    guard phase == .active, !isFixture else { return }
+                    Task {
+                        await access.refresh()
+                        if access.state == .authorized { await model.refreshFromCloud() }
+                    }
+                }
+                .onChange(of: access.state) { _, state in
+                    model.setCloudAccess(state == .authorized)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: ASAuthorizationAppleIDProvider.credentialRevokedNotification)) { _ in
+                    guard !isFixture else { return }
+                    model.setCloudAccess(false)
+                    access.revoke()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
+                    guard access.state == .authorized, !isFixture else { return }
+                    model.invalidateSyncPasses()
                     Task { await model.refreshFromCloud() }
                 }
         }
     }
 
+    private var isFixture: Bool {
+        #if DEBUG
+        isDemo || fixture != nil
+        #else
+        false
+        #endif
+    }
+
+    private var isAuthorized: Bool { isFixture || access.state == .authorized }
+
     @ViewBuilder
-    private var journalView: some View {
+    private var content: some View {
         #if DEBUG
         if fixture?.isCleanup == true {
             Text("Test journal cleaned")
+        } else if isFixture {
+            RootView()
+                .defaultAppStorage(fixture?.defaults ?? .standard)
+                .task { await model.openJournal() }
         } else {
-            RootView().defaultAppStorage(fixture?.defaults ?? .standard)
+            accountContent
         }
         #else
-        RootView()
+        accountContent
         #endif
+    }
+
+    @ViewBuilder
+    private var accountContent: some View {
+        switch access.state {
+        case .checking:
+            ProgressView("Opening Calorie…").botanicalBackground()
+        case .locked:
+            CalorieSignInView(access: access)
+        case .authorized:
+            RootView().task {
+                model.setCloudAccess(true)
+                if model.isLoading {
+                    await model.openJournal()
+                } else {
+                    await model.refreshFromCloud()
+                }
+            }
+        }
     }
 }
 
@@ -96,9 +146,7 @@ private struct PersistentJournalFixture {
 
     func makeModel() -> AppModel {
         AppModel(
-            store: CalorieStore(fileURL: directory.appending(path: "journal-v1.json")),
-            mirror: nil,
-            legacyJournal: nil
+            store: CalorieStore(fileURL: directory.appending(path: "journal-v1.json"))
         )
     }
 }

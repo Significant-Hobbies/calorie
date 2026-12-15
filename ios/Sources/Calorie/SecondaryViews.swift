@@ -1,20 +1,8 @@
-import AuthenticationServices
 import CalorieCore
 import Charts
 import SaaSMakerUI
 import SwiftUI
 import UniformTypeIdentifiers
-
-enum CalorieAccountCopy {
-    static let unsignedOverview = "Calorie keeps working on this device without an account. Sign in with Apple to privately mirror your journal to iCloud and Significant Hobbies so every device and a fresh install stay in sync."
-    static let googleRecovery = "Previously connected this journal with Google? Use Google to reopen that existing Calorie account."
-    static let connectedOverview = "Your journal privately mirrors to iCloud and Significant Hobbies with this account. Every record — entries, notes, goals, and context — restores from either source."
-    static let appleLinked = "Sign in with Apple can reopen this account. Choosing to share or hide your Apple email does not change your journal."
-    static let appleLinkPrompt = "Add Sign in with Apple so you can reopen this account without the Google recovery step."
-    static let onboardingLocalFirst = "Calorie stores this entry on this device first. If you connect an account later, your journal can also sync privately."
-    static let existingAccountConnected = "Existing Calorie account connected."
-    static let accountJournalReplacement = "Connect this journal to your account so records merge privately across iCloud and Significant Hobbies."
-}
 
 struct ProgressViewScreen: View {
     @Environment(AppModel.self) private var model
@@ -445,7 +433,7 @@ struct YouView: View {
     @State private var isProfilePresented = false
     @State private var isImporterPresented = false
     @State private var showReset = false
-    @State private var showDeleteAccount = false
+    @State private var showCloudConfirmation = false
     @State private var isRoutineManagerPresented = false
 
     private var appVersion: String {
@@ -510,7 +498,7 @@ struct YouView: View {
                         .font(CalorieType.caption)
                         .foregroundStyle(.secondary)
                 }
-                youSection("Account & sync") {
+                youSection("iCloud") {
                     accountControls
                 }
                 }
@@ -549,9 +537,13 @@ struct YouView: View {
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             if let data = try? Data(contentsOf: url) { Task { await model.prepareImport(data) } }
         }
-        .alert("Replace the local journal?", isPresented: $model.isImportConfirmationPresented) {
-            Button("Replace", role: .destructive) { Task { await model.confirmImport() } }
-                .textCase(.lowercase).accessibilityLabel("Replace")
+        .alert(model.legacyImport == nil ? "Replace the local journal?" : "Merge this backup?", isPresented: $model.isImportConfirmationPresented) {
+            if model.legacyImport == nil {
+                Button("Replace", role: .destructive) { Task { await model.confirmImport() } }
+                    .textCase(.lowercase).accessibilityLabel("Replace")
+            } else {
+                Button("Merge") { Task { await model.confirmImport() } }
+            }
             Button("Cancel", role: .cancel) { model.importPreview = nil }
                 .textCase(.lowercase).accessibilityLabel("Cancel")
         } message: {
@@ -565,139 +557,46 @@ struct YouView: View {
         } message: {
             Text("Usage counts remain on this device.")
         }
-        .confirmationDialog(
-            "Delete your Calorie cloud account?",
-            isPresented: $showDeleteAccount,
-            titleVisibility: .visible
-        ) {
-            Button("Delete cloud account", role: .destructive) {
-                Task { await model.deleteCloudAccount() }
+        .confirmationDialog("Sync this journal with iCloud?", isPresented: $showCloudConfirmation) {
+            Button("Sync with iCloud") {
+                Task { await model.syncNow(confirmExistingJournal: true) }
             }
-            .textCase(.lowercase).accessibilityLabel("Delete cloud account")
             Button("Cancel", role: .cancel) {}
-                .textCase(.lowercase).accessibilityLabel("Cancel")
         } message: {
-            Text("Cloud data and linked sign-ins will be deleted. Your journal on this device will remain until you reset it separately.")
+            Text("Calorie will merge this journal with the private iCloud journal for the Apple Account in iPhone Settings.")
         }
     }
 
-    @ViewBuilder
     private var accountControls: some View {
-        if let account = model.account {
-            Label(
-                "Cloud journal connected",
-                systemImage: "checkmark.icloud.fill"
-            )
-            .font(CalorieType.headline)
-            .frame(minHeight: 44)
-            Text(account.email)
-                .font(CalorieType.subheadline)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-            Text(CalorieAccountCopy.connectedOverview)
-                .font(CalorieType.subheadline)
-                .foregroundStyle(.secondary)
-            if model.needsAccountApproval {
-                Button { Task { await model.approveCloudAccount() } } label: {
-                    Label("connect this journal", systemImage: "checkmark.icloud.fill").accessibilityLabel("Connect this journal")
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                }
-                .buttonStyle(SMButtonStyle(.brand))
-                .disabled(model.isAccountWorking)
-            } else if model.isBoundToDifferentAccount {
-                Text("This journal is connected to a different account. Sign in to that account to sync it.")
-                    .font(CalorieType.caption)
-                    .foregroundStyle(.secondary)
-            }
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label(syncStatusText, systemImage: syncStatusSymbol)
-                    .font(CalorieType.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                Label(model.cloudStatusText, systemImage: model.cloudStatusSymbol)
+                    .font(CalorieType.subheadline.weight(.semibold))
                 Spacer()
-                Button("Sync now") {
-                    Task { await model.syncNow() }
+                if model.isSyncing {
+                    ProgressView().accessibilityLabel("Syncing with iCloud")
+                } else {
+                    Button(model.needsCloudConfirmation ? "Set up sync" : "Sync now") {
+                        if model.needsCloudConfirmation {
+                            showCloudConfirmation = true
+                        } else {
+                            Task { await model.syncNow() }
+                        }
+                    }
+                    .font(CalorieType.callout.weight(.semibold))
+                    .frame(minHeight: 44)
                 }
-                .textCase(.lowercase).accessibilityLabel("Sync now")
-                .font(CalorieType.caption.weight(.bold))
-                .frame(minHeight: 44)
-                .disabled(model.isAccountWorking)
             }
-            Button { Task { await model.signOut() } } label: {
-                Label("sign out", systemImage: "rectangle.portrait.and.arrow.right").accessibilityLabel("Sign out")
-                    .frame(maxWidth: .infinity, minHeight: 48)
-            }
-            .buttonStyle(SMButtonStyle(.outline))
-            Button(role: .destructive) { showDeleteAccount = true } label: {
-                Label("delete cloud account", systemImage: "person.crop.circle.badge.minus").accessibilityLabel("Delete cloud account")
-                    .frame(maxWidth: .infinity, minHeight: 48)
-            }
-            if account.hasApple {
-                Text(CalorieAccountCopy.appleLinked)
-                    .font(CalorieType.subheadline)
+            if let notice = model.cloudNotice {
+                Text(notice)
+                    .font(CalorieType.callout)
                     .foregroundStyle(.secondary)
-            } else {
-                Text(CalorieAccountCopy.appleLinkPrompt)
-                    .font(CalorieType.caption)
+            } else if model.needsCloudConfirmation {
+                Text("Choose iCloud sync for the journal already on this iPhone.")
+                    .font(CalorieType.callout)
                     .foregroundStyle(.secondary)
-                appleButton
-            }
-        } else {
-            Label("on this device", systemImage: "ipad.and.iphone").accessibilityLabel("On this device")
-                .font(CalorieType.headline)
-                .frame(minHeight: 44)
-            Text(CalorieAccountCopy.unsignedOverview)
-                .font(CalorieType.subheadline)
-                .foregroundStyle(.secondary)
-            Text(CalorieAccountCopy.googleRecovery)
-                .font(CalorieType.caption)
-                .foregroundStyle(.secondary)
-            Button { Task { await model.connectExistingAccount() } } label: {
-                Label("reopen existing account", systemImage: "person.crop.circle.badge.checkmark").accessibilityLabel("Reopen existing account")
-                    .frame(maxWidth: .infinity, minHeight: 48)
-            }
-            .buttonStyle(SMButtonStyle(.brand))
-            Text("Starting a new cloud journal instead?")
-                .font(CalorieType.caption)
-                .foregroundStyle(.secondary)
-            appleButton
-        }
-        if model.isAccountWorking {
-            ProgressView("Securing your account…")
-                .frame(maxWidth: .infinity, minHeight: 44)
-        }
-        if let notice = model.accountNotice {
-            Label(notice, systemImage: "checkmark.circle.fill")
-                .font(CalorieType.caption)
-                .foregroundStyle(CaloriePalette.moss)
-                .accessibilityLabel("Account status: \(notice)")
-        }
-    }
-
-    private var appleButton: some View {
-        SignInWithAppleButton(.continue) { request in
-            model.accountModel?.prepareApple(request)
-        } onCompletion: { result in
-            Task {
-                await model.accountModel?.completeApple(result)
-                await model.finishAppleSignIn()
             }
         }
-        .signInWithAppleButtonStyle(colorScheme == .dark ? .white : .black)
-        .frame(maxWidth: .infinity, minHeight: 48)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .accessibilityIdentifier("account-sign-in-with-apple")
-        .disabled(model.isAccountWorking)
-    }
-
-    private var syncStatusText: String {
-        CalorieSyncStatusCopy.text(
-            for: model.document.syncState,
-            pendingCount: model.pendingSyncCount
-        )
-    }
-
-    private var syncStatusSymbol: String {
-        CalorieSyncStatusCopy.symbol(for: model.document.syncState)
     }
 
     private func youSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

@@ -78,12 +78,8 @@ struct TodayView: View {
     }
 
     private var syncLabel: some View {
-        let text = CalorieSyncStatusCopy.text(
-            for: model.document.syncState,
-            pendingCount: model.pendingSyncCount
-        )
-        return SMStatusPill(text.lowercased())
-            .accessibilityLabel(text)
+        SMStatusPill(model.cloudStatusText.lowercased())
+            .accessibilityLabel(model.cloudStatusText)
     }
 
     private var greeting: String {
@@ -327,12 +323,12 @@ struct TodayView: View {
 }
 
 enum CalorieSyncStatusCopy {
-    static func text(for state: SyncState, pendingCount: Int) -> String {
+    static func text(for state: SyncState) -> String {
         switch state {
         case .localOnly: "On this device"
-        case .pending: pendingCount == 1 ? "1 change waiting" : "\(pendingCount) changes waiting"
+        case .pending: "Sync pending"
         case .synced: "Up to date"
-        case .conflict: "Choice required"
+        case .conflict: "On this device"
         case .failed: "Sync needs attention"
         }
     }

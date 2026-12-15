@@ -12,9 +12,9 @@ ios
 
 The primary user is someone logging food with one hand, often immediately
 after eating, and checking progress in short bursts throughout the day. The
-first user is the owner. The default journal stays on the Apple device with no
-account; optional Sign in with Apple adds a private D1-backed sync copy without
-making the network part of the launch path.
+first user is the owner. Sign in with Apple opens the journal, and the journal
+remains usable on the device offline. Private iCloud sync keeps the journal
+available across the owner's signed-in iOS devices.
 
 ## Product Purpose
 

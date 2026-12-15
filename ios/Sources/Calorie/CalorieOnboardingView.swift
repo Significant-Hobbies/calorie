@@ -249,9 +249,6 @@ struct CalorieOnboardingView: View {
             .buttonStyle(BotanicalButtonStyle())
             .disabled(firstFood == nil || isSaving)
 
-            Text(CalorieAccountCopy.onboardingLocalFirst)
-                .font(CalorieType.caption)
-                .foregroundStyle(.secondary)
             backButton(to: targetPlan == "manual" ? .manualTargets : .targets)
         }
     }
