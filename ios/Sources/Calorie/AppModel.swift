@@ -498,18 +498,21 @@ final class AppModel {
             // A newer local write or a locked journal already superseded this pass.
         } catch {
             guard pass.generation == storeGeneration else { return }
-            if let ownerError = error as? CalorieCloudOwner.AccessError {
-                switch ownerError {
-                case .differentAccount, .noAccount:
-                    pausedForCloudOwner = true
-                    syncRequestedAfterMutation = false
-                case .confirmationRequired:
-                    break
-                }
-            }
+            pauseAutomaticSyncIfNeeded(error)
             cloudNotice = (error as? CalorieCloudOwner.AccessError)?.localizedDescription
                 ?? "Couldn’t finish iCloud sync. Your journal is available on this iPhone."
             try? await setSyncState(.failed, generation: pass.generation)
+        }
+    }
+
+    private func pauseAutomaticSyncIfNeeded(_ error: Error) {
+        guard let ownerError = error as? CalorieCloudOwner.AccessError else { return }
+        switch ownerError {
+        case .differentAccount, .noAccount:
+            pausedForCloudOwner = true
+            syncRequestedAfterMutation = false
+        case .confirmationRequired:
+            break
         }
     }
 
