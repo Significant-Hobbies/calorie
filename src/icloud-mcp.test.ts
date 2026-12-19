@@ -106,6 +106,9 @@ function cloudFixture() {
     ['token-a-new', 'apple-a'],
   ]);
   const zoneOwners = new Set(['apple-a', 'apple-b']);
+  const concurrentZoneCreate = new Map<string, boolean>();
+  const failedChanges = new Set<string>();
+  const failedZoneLists = new Set<string>();
   const requests: Array<{ path: string; owner: string }> = [];
   let counter = 0;
   vi.stubGlobal(
@@ -138,7 +141,18 @@ function cloudFixture() {
         Response.json(body, { headers: { 'X-Apple-CloudKit-Web-Auth-Token': next } });
       if (path === 'users/current') return reply({ userRecordName: owner });
       const zoneID = { zoneName: 'Sync', ownerRecordName: owner };
-      if (path === 'zones/list') return reply({ zones: zoneOwners.has(owner) ? [{ zoneID }] : [] });
+      if (path === 'zones/list') {
+        if (failedZoneLists.has(owner)) return reply({ serverErrorCode: 'SERVICE_UNAVAILABLE' });
+        return reply({
+          zones: [
+            {
+              zoneID: { zoneName: '_defaultZone', ownerRecordName: owner },
+              serverErrorCode: 'ACCESS_DENIED',
+            },
+            ...(zoneOwners.has(owner) ? [{ zoneID }] : []),
+          ],
+        });
+      }
       const body = JSON.parse(String(init?.body));
       if (path === 'zones/modify') {
         const expected = {
@@ -146,6 +160,10 @@ function cloudFixture() {
         };
         if (JSON.stringify(body) !== JSON.stringify(expected))
           throw new Error('Unexpected zone creation.');
+        if (concurrentZoneCreate.has(owner)) {
+          if (concurrentZoneCreate.get(owner)) zoneOwners.add(owner);
+          return reply({ zones: [{ zoneID, serverErrorCode: 'EXISTS' }] });
+        }
         if (zoneOwners.has(owner)) return reply({ zones: [{ zoneID, serverErrorCode: 'EXISTS' }] });
         zoneOwners.add(owner);
         return reply({ zones: [{ zoneID }] });
@@ -157,7 +175,7 @@ function cloudFixture() {
         ) {
           throw new Error('Unexpected zone owner.');
         }
-        if (!zoneOwners.has(owner))
+        if (!zoneOwners.has(owner) || failedChanges.has(owner))
           return reply({ zones: [{ zoneID, serverErrorCode: 'ZONE_NOT_FOUND' }] });
         return reply({
           zones: [
@@ -205,7 +223,7 @@ function cloudFixture() {
       throw new Error('Unrecognized CloudKit request.');
     })
   );
-  return { records, requests, zoneOwners };
+  return { records, requests, zoneOwners, concurrentZoneCreate, failedChanges, failedZoneLists };
 }
 
 function setup() {
@@ -421,6 +439,33 @@ describe('private iCloud MCP connection', () => {
     ]);
     expect(cloud.zoneOwners.has('apple-b')).toBe(false);
     expect(await asA(journalPage)).toMatchObject({ records: [saved] });
+  });
+
+  it('handles simultaneous native zone creation and rejects unverified conflicts', async () => {
+    const { env, pair, cloud } = setup();
+    cloud.zoneOwners.delete('apple-a');
+    cloud.zoneOwners.delete('apple-b');
+    cloud.concurrentZoneCreate.set('apple-a', true);
+    cloud.concurrentZoneCreate.set('apple-b', false);
+    await pair('google-a', 'web-a', 'token-a-0');
+    await pair('google-b', 'web-b', 'token-b-0');
+    const input = {
+      kind: 'waterEntry' as const,
+      id,
+      data: { timestamp, millilitres: 250 },
+      confirm: true as const,
+    };
+    const create = (client: ICloudClient, owner: string) =>
+      createJournalRecord(client, owner, input);
+    expect(await withICloudSession(env, 'google-a', create)).toMatchObject({ data: input.data });
+    await expect(withICloudSession(env, 'google-b', create)).rejects.toMatchObject({
+      code: 'conflict',
+    });
+    expect(cloud.records.get('apple-b')?.size).toBe(0);
+    cloud.failedChanges.add('apple-a');
+    await expect(withICloudSession(env, 'google-a', journalPage)).rejects.toMatchObject({
+      code: 'upstream_error',
+    });
   });
 
   it('serializes a user’s single-use session and logs saved food with scaled nutrition and atomic last-used update', async () => {
@@ -641,7 +686,7 @@ async function oauthFixture() {
 }
 
 it('enforces delegated write at the actual MCP endpoint, validates confirmation, and reports live iCloud totals', async () => {
-  const { env, pair, cloud } = setup();
+  const { env, pair, cloud, sql } = setup();
   const token = await oauthFixture();
   await pair('google-a', 'web-a', 'token-a-0');
   const read = await token('calorie.read');
@@ -668,6 +713,37 @@ it('enforces delegated write at the actual MCP endpoint, validates confirmation,
     ).result;
   }
   const input = { kind: 'waterEntry', id, data: { timestamp, millilitres: 350 }, confirm: true };
+  cloud.zoneOwners.delete('apple-a');
+  const initialRequests = cloud.requests.length;
+  expect(await call('get_icloud_connection', {}, read)).toMatchObject({
+    isError: false,
+    structuredContent: { item: { connected: true } },
+  });
+  expect(cloud.requests).toHaveLength(initialRequests);
+  expect(await call('get_icloud_connection', { checkJournal: true }, read)).toMatchObject({
+    isError: false,
+    structuredContent: { item: { connected: true, journalReady: false } },
+  });
+  cloud.failedZoneLists.add('apple-a');
+  expect(await call('get_icloud_connection', { checkJournal: true }, read)).toMatchObject({
+    isError: false,
+    structuredContent: {
+      item: { connected: true, journalReady: null, journalError: { code: 'upstream_error' } },
+    },
+  });
+  cloud.failedZoneLists.delete('apple-a');
+  sql
+    .prepare('UPDATE mcp_icloud_connections SET lease_id = ?, lease_until = ? WHERE subject = ?')
+    .run('test-busy', Date.now() + 60_000, 'google-a');
+  const busyRequests = cloud.requests.length;
+  expect(await call('get_icloud_connection', { checkJournal: true }, read)).toMatchObject({
+    isError: false,
+    structuredContent: { item: { connected: true, busy: true } },
+  });
+  expect(cloud.requests).toHaveLength(busyRequests);
+  sql
+    .prepare('UPDATE mcp_icloud_connections SET lease_id = NULL, lease_until = 0 WHERE subject = ?')
+    .run('google-a');
   expect(await call('create_journal_record', input, read)).toMatchObject({
     isError: true,
     structuredContent: { error: { code: 'insufficient_scope' } },
@@ -682,6 +758,7 @@ it('enforces delegated write at the actual MCP endpoint, validates confirmation,
     structuredContent: { error: { code: 'invalid_input' } },
   });
   expect(cloud.records.get('apple-a')?.size).toBe(0);
+  expect(cloud.zoneOwners.has('apple-a')).toBe(false);
   expect(await call('create_journal_record', input, write)).toMatchObject({
     isError: false,
     structuredContent: { item: { data: input.data } },

@@ -308,8 +308,9 @@ export async function journalZoneExists(client: ICloudClient, owner: string) {
   const response = await client.request('zones/list');
   let found = false;
   for (const item of cloudArray(response.zones)) {
-    checkCloudError(item);
-    if (cloudObject(item.zoneID).zoneName === zone.zoneName) {
+    const zoneID = cloudObject(item.zoneID);
+    if (zoneID.zoneName === zone.zoneName) {
+      checkCloudError(item);
       validateJournalZone(item.zoneID, owner);
       found = true;
     }

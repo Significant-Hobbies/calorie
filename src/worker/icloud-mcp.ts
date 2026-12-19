@@ -98,17 +98,24 @@ const tools: Record<string, Tool> = {
     (c, subject) => beginICloudPairing(c.env, subject)
   ),
   get_icloud_connection: defineTool(
-    'Check whether an Apple iCloud session has been paired and whether its private Calorie journal zone is ready.',
-    empty,
-    async (c, subject) => {
+    'Check whether an Apple iCloud session has been paired. Optionally checkJournal=true to verify its private Calorie journal zone with a live Apple request.',
+    z.strictObject({ checkJournal: z.boolean().optional() }),
+    async (c, subject, input) => {
       const status = await iCloudConnectionStatus(c.env, subject);
-      return {
-        ...status,
-        ...(status.connected && !status.busy
-          ? { journalReady: await withICloudSession(c.env, subject, journalZoneExists) }
-          : {}),
-        disconnectUrl: `${ORIGIN}/api/icloud/connect/disconnect`,
-      };
+      const disconnectUrl = `${ORIGIN}/api/icloud/connect/disconnect`;
+      if (!input.checkJournal || !status.connected || status.busy)
+        return { ...status, disconnectUrl };
+      try {
+        const journalReady = await withICloudSession(c.env, subject, journalZoneExists);
+        return { ...status, journalReady, disconnectUrl };
+      } catch (error) {
+        return {
+          ...(await iCloudConnectionStatus(c.env, subject)),
+          journalReady: null,
+          journalError: safeError(error),
+          disconnectUrl,
+        };
+      }
     }
   ),
   disconnect_icloud: defineTool(
