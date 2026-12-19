@@ -291,18 +291,62 @@ function publicRecord(record: JournalRecord) {
   return { ...record, data: record.data ? fieldsOnly(record.kind, record.data) : null };
 }
 
-function zone(owner: string) {
-  return { zoneName: 'Sync', ownerRecordName: owner };
+// The endpoint is the signed-in user's private database. Omitting the optional
+// owner uses CloudKit's current-user zone identifier, just like the native app.
+const zone = { zoneName: 'Sync' };
+
+function validateJournalZone(value: unknown, owner: string) {
+  const actualZone = cloudObject(value);
+  if (
+    actualZone.zoneName !== zone.zoneName ||
+    (actualZone.ownerRecordName && actualZone.ownerRecordName !== owner)
+  )
+    throw invalidRecord();
+}
+
+export async function journalZoneExists(client: ICloudClient, owner: string) {
+  const response = await client.request('zones/list');
+  let found = false;
+  for (const item of cloudArray(response.zones)) {
+    const zoneID = cloudObject(item.zoneID);
+    if (zoneID.zoneName === zone.zoneName) {
+      checkCloudError(item);
+      validateJournalZone(item.zoneID, owner);
+      found = true;
+    }
+  }
+  return found;
+}
+
+async function ensureJournalZone(client: ICloudClient, owner: string) {
+  if (await journalZoneExists(client, owner)) return;
+  try {
+    const response = await client.request('zones/modify', {
+      operations: [{ operationType: 'create', zone: { zoneID: zone } }],
+    });
+    const [created] = cloudArray(response.zones);
+    if (!created) throw invalidRecord();
+    checkCloudError(created);
+    validateJournalZone(created.zoneID, owner);
+  } catch (error) {
+    // The iPhone can initialize the same zone concurrently. Accept the race
+    // only after reading the expected zone from the paired private database.
+    if (!(error instanceof ICloudError && error.code === 'conflict')) throw error;
+    if (!(await journalZoneExists(client, owner))) throw error;
+  }
 }
 
 async function lookup(client: ICloudClient, owner: string, kind: RecordKind, recordId: string) {
   const { name } = journalName(kind, recordId);
   const response = await client.request('records/lookup', {
-    zoneID: zone(owner),
+    zoneID: zone,
     records: [{ recordName: name }],
   });
   const [row] = cloudArray(response.records);
-  if (!row || row.recordName !== name) throw invalidRecord();
+  if (!row) throw invalidRecord();
+  if (row.serverErrorCode === 'ZONE_NOT_FOUND') checkCloudError(row);
+  if (row.recordName !== name) throw invalidRecord();
+  if (row.zoneID) validateJournalZone(row.zoneID, owner);
   if (row.serverErrorCode === 'NOT_FOUND' || row.serverErrorCode === 'UNKNOWN_ITEM') return null;
   return decodeRecord(kind, recordId, row);
 }
@@ -334,20 +378,27 @@ export async function journalPage(
   cursor?: string,
   limit = 100
 ) {
-  const response = await client.request('changes/zone', {
-    zones: [{ zoneID: zone(owner), ...(cursor ? { syncToken: cursor } : {}) }],
-    resultsLimit: limit,
-    desiredRecordTypes: ['MirrorRecord'],
-  });
-  const [page] = cloudArray(response.zones);
-  if (!page) throw invalidRecord();
-  checkCloudError(page);
-  const actualZone = cloudObject(page.zoneID);
-  if (
-    actualZone.zoneName !== 'Sync' ||
-    (actualZone.ownerRecordName && actualZone.ownerRecordName !== owner)
-  )
-    throw invalidRecord();
+  let page: CloudObject;
+  try {
+    const response = await client.request('changes/zone', {
+      zones: [{ zoneID: zone, ...(cursor ? { syncToken: cursor } : {}) }],
+      resultsLimit: limit,
+      desiredRecordTypes: ['MirrorRecord'],
+    });
+    [page] = cloudArray(response.zones);
+    if (!page) throw invalidRecord();
+    checkCloudError(page);
+  } catch (error) {
+    if (!(error instanceof ICloudError && error.code === 'zone_not_found')) throw error;
+    const exists = await journalZoneExists(client, owner);
+    throw new ICloudError(
+      exists ? 'upstream_error' : 'zone_not_found',
+      exists
+        ? 'The private Sync zone exists, but iCloud could not return its changes.'
+        : 'No Calorie Sync zone exists in this private iCloud account. The first confirmed record creation or native iCloud sync initializes it.'
+    );
+  }
+  validateJournalZone(page.zoneID, owner);
   const removedKeys: string[] = [];
   const records = cloudArray(page.records).flatMap((row) => {
     checkCloudError(row);
@@ -410,7 +461,7 @@ async function writeOperations(
   operations: ReturnType<typeof changeOperation>[]
 ) {
   const response = await client.request('records/modify', {
-    zoneID: zone(owner),
+    zoneID: zone,
     atomic: true,
     operations,
   });
@@ -418,6 +469,7 @@ async function writeOperations(
   if (results.length !== operations.length) throw invalidRecord();
   return results.map((row, index) => {
     checkCloudError(row);
+    if (row.zoneID) validateJournalZone(row.zoneID, owner);
     const identity = recordIdentity(row);
     if (!identity || row.recordName !== operations[index].record.recordName) throw invalidRecord();
     const decoded = decodeRecord(identity.kind, identity.id, row);
@@ -457,7 +509,14 @@ export async function createJournalRecord(
 ) {
   const key = journalName(input.kind, input.id);
   const data = validateRecord(input.kind, key.id, input.data);
-  const current = await lookup(client, owner, input.kind, key.id);
+  let current: JournalRecord | null;
+  try {
+    current = await lookup(client, owner, input.kind, key.id);
+  } catch (error) {
+    if (!(error instanceof ICloudError && error.code === 'zone_not_found')) throw error;
+    await ensureJournalZone(client, owner);
+    current = await lookup(client, owner, input.kind, key.id);
+  }
   if (current) {
     if (current.data && sameData(current.data, data)) return publicRecord(current);
     throw new ICloudError('conflict', 'This record ID already exists. Read it before updating.');

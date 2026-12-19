@@ -20,6 +20,7 @@ import {
   deleteJournalRecord,
   describeJournalSchema,
   getJournalRecord,
+  journalZoneExists,
   listJournalRecords,
   logSavedFood,
   recordCreate,
@@ -97,12 +98,25 @@ const tools: Record<string, Tool> = {
     (c, subject) => beginICloudPairing(c.env, subject)
   ),
   get_icloud_connection: defineTool(
-    'Check whether an Apple iCloud session has been paired with this MCP account.',
-    empty,
-    async (c, subject) => ({
-      ...(await iCloudConnectionStatus(c.env, subject)),
-      disconnectUrl: `${ORIGIN}/api/icloud/connect/disconnect`,
-    })
+    'Check whether an Apple iCloud session has been paired. Optionally checkJournal=true to verify its private Calorie journal zone with a live Apple request.',
+    z.strictObject({ checkJournal: z.boolean().optional() }),
+    async (c, subject, input) => {
+      const status = await iCloudConnectionStatus(c.env, subject);
+      const disconnectUrl = `${ORIGIN}/api/icloud/connect/disconnect`;
+      if (!input.checkJournal || !status.connected || status.busy)
+        return { ...status, disconnectUrl };
+      try {
+        const journalReady = await withICloudSession(c.env, subject, journalZoneExists);
+        return { ...status, journalReady, disconnectUrl };
+      } catch (error) {
+        return {
+          ...(await iCloudConnectionStatus(c.env, subject)),
+          journalReady: null,
+          journalError: safeError(error),
+          disconnectUrl,
+        };
+      }
+    }
   ),
   disconnect_icloud: defineTool(
     'Disconnect the stored Apple session and cancel pending pairing links. Requires confirmation.',

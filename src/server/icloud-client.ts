@@ -34,6 +34,7 @@ export function checkCloudError(value: CloudObject) {
     case 'CONFLICT':
     case 'SERVER_RECORD_CHANGED':
     case 'ALREADY_EXISTS':
+    case 'EXISTS':
       throw new ICloudError('conflict', 'The record changed. Read it again before retrying.');
     case 'NOT_FOUND':
     case 'UNKNOWN_ITEM':
