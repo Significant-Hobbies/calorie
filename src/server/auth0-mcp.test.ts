@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { findCalorieUserByGoogleId, verifyCalorieAuth0Subject } from './auth0-mcp';
+import {
+  findCalorieUserByGoogleId,
+  verifyCalorieAuth0Grant,
+  verifyCalorieAuth0Subject,
+} from './auth0-mcp';
 
 const issuer = 'https://fleet-test.us.auth0.com/';
 const audience = 'https://mcp.significanthobbies.com/calorie/mcp';
@@ -84,5 +88,22 @@ describe('Calorie Auth0 MCP verification', () => {
     } as unknown as D1Database;
     await expect(findCalorieUserByGoogleId(db, 'google-user-1')).resolves.toBe('calorie-user-1');
     expect(seen).toEqual(['google-user-1']);
+  });
+
+  it('requires delegated read and write consent, not account-level permissions', async () => {
+    const signed = await fixture();
+    const env = { AUTH0_ISSUER: issuer, AUTH0_MCP_AUDIENCE: audience };
+    for (const scope of ['calorie.read', 'calorie.write', undefined]) {
+      const token = await signed.token({ scope, permissions: ['calorie.read', 'calorie.write'] });
+      await expect(verifyCalorieAuth0Grant(token, env, signed.keys)).resolves.toMatchObject({
+        delegatedRead: scope === 'calorie.read',
+        delegatedWrite: false,
+      });
+    }
+    const token = await signed.token({ scope: 'calorie.read calorie.write' });
+    await expect(verifyCalorieAuth0Grant(token, env, signed.keys)).resolves.toMatchObject({
+      delegatedRead: true,
+      delegatedWrite: true,
+    });
   });
 });
