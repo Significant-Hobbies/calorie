@@ -313,7 +313,12 @@ function dispatchMessage(
   return rpcError(id, -32601, 'Method unavailable.');
 }
 
-function browserPage(content: string, status = 200, cookie?: string) {
+function browserPage(
+  content: string,
+  status = 200,
+  cookie?: string,
+  permitsGoogleRedirect = false
+) {
   return new Response(
     `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calorie · Connect iCloud</title><style>body{font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1.5rem;line-height:1.6;color:#173e31;background:#fbfaf5}button{font:inherit;padding:.7rem 1.2rem;border:0;border-radius:.6rem;color:white;background:#24674c;cursor:pointer}</style><main><h1>Calorie</h1>${content}</main></html>`,
     {
@@ -322,8 +327,7 @@ function browserPage(content: string, status = 200, cookie?: string) {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
         'Referrer-Policy': 'strict-origin',
-        'Content-Security-Policy':
-          "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'${permitsGoogleRedirect ? ' https://accounts.google.com' : ''}; frame-ancestors 'none'; base-uri 'none'`,
         ...(cookie ? { 'Set-Cookie': cookie } : {}),
       },
     }
@@ -339,7 +343,10 @@ function browserPairing(c: AppContext) {
   if (!/^[a-f0-9]{64}$/u.test(ticket))
     return browserPage('<p>Start a new connection from the Calorie MCP.</p>', 400);
   return browserPage(
-    `<p>Verify the Google account you connected to the MCP, then authorize the Apple Account you use for iCloud in Calorie. Your MCP account will be able to access your private journal with the permissions you grant.</p><form method="post" action="/api/icloud/connect"><input type="hidden" name="ticket" value="${ticket}"><button type="submit">Verify Google account</button></form>`
+    `<p>Verify the Google account you connected to the MCP, then authorize the Apple Account you use for iCloud in Calorie. Your MCP account will be able to access your private journal with the permissions you grant.</p><form method="post" action="/api/icloud/connect"><input type="hidden" name="ticket" value="${ticket}"><button type="submit">Verify Google account</button></form>`,
+    200,
+    undefined,
+    true
   );
 }
 
@@ -369,8 +376,10 @@ async function googleRedirect(c: AppContext, callback: string, pairing?: string)
   if (!signIn.ok || !data.url || new URL(data.url).origin !== 'https://accounts.google.com') {
     throw new ICloudError('unavailable', 'Google account verification failed.');
   }
+  const destination = new URL(data.url);
+  destination.searchParams.set('prompt', 'select_account');
   const headers = new Headers({
-    Location: data.url,
+    Location: destination.href,
     'Cache-Control': 'no-store',
     'Referrer-Policy': 'strict-origin',
   });
@@ -492,6 +501,8 @@ async function finishBrowserPairing(c: AppContext) {
 }
 
 async function browserDisconnectPage(c: AppContext) {
+  const verifyForm =
+    '<form method="post" action="/api/icloud/connect/disconnect/google"><button type="submit">Verify Google account</button></form>';
   try {
     const connections = await browserICloudConnections(c.env, await browserUserId(c));
     const forms = connections
@@ -501,11 +512,17 @@ async function browserDisconnectPage(c: AppContext) {
       )
       .join('');
     return browserPage(
-      `<p>Remove the stored Apple session and cancel pending connections for the Google account you select. Your journal stays in iCloud.</p>${forms || '<p>No active connection for this Google account.</p>'}`
+      `<p>Remove the stored Apple session and cancel pending connections for the Google account you select. Your journal stays in iCloud.</p>${forms || '<p>No active connection for this Google account.</p>'}<p>To use a different Google account, verify again.</p>${verifyForm}`,
+      200,
+      undefined,
+      true
     );
   } catch {
     return browserPage(
-      '<p>Verify your connected Google account to disconnect iCloud.</p><form method="post" action="/api/icloud/connect/disconnect/google"><button type="submit">Verify Google account</button></form>'
+      `<p>Verify your connected Google account to disconnect iCloud.</p>${verifyForm}`,
+      200,
+      undefined,
+      true
     );
   }
 }
@@ -530,9 +547,15 @@ async function browserDisconnect(c: AppContext) {
       return browserPage('<p>Choose a valid connection.</p>', 400);
     await disconnectBrowserICloud(c.env, await browserUserId(c), subject);
     return browserPage('<p>iCloud was disconnected. Your journal remains in iCloud.</p>');
-  } catch {
+  } catch (error) {
+    if (error instanceof ICloudError && error.code === 'busy') {
+      return browserPage(
+        '<p>An iCloud operation is running. Wait a moment, then <a href="/api/icloud/connect/disconnect">try disconnecting again</a>.</p>',
+        409
+      );
+    }
     return browserPage(
-      '<p>Could not disconnect this account. Verify your Google account and try again.</p>',
+      '<p>Could not disconnect this account. <a href="/api/icloud/connect/disconnect">Verify your Google account and try again.</a></p>',
       400
     );
   }

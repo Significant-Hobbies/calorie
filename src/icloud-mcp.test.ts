@@ -248,6 +248,7 @@ describe('private iCloud MCP connection', () => {
     );
     expect(response.status).toBe(200);
     expect(response.headers.get('Referrer-Policy')).toBe('strict-origin');
+    expect(response.headers.get('Content-Security-Policy')).toContain("form-action 'self';");
     expect(await response.text()).toContain('Review Apple Account');
     expect(cloud.requests).toHaveLength(0);
     const forged = await app.fetch(
@@ -264,6 +265,33 @@ describe('private iCloud MCP connection', () => {
     );
     expect(forged.status).toBe(403);
     expect(await iCloudConnectionStatus(env, 'google-a')).toEqual({ connected: false });
+  });
+
+  it('permits Google verification only on pages with Google sign-in forms', async () => {
+    const { env } = setup();
+    for (const path of [
+      `/api/icloud/connect?ticket=${'a'.repeat(64)}`,
+      '/api/icloud/connect/disconnect',
+    ]) {
+      const response = await app.fetch(new Request(`${origin}${path}`), env as never);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('Content-Security-Policy')).toContain(
+        "form-action 'self' https://accounts.google.com;"
+      );
+      expect(await response.text()).toContain('Verify Google account');
+    }
+    const response = await app.fetch(
+      new Request(`${origin}/api/icloud/connect/disconnect`, {
+        method: 'POST',
+        headers: {
+          Origin: 'https://untrusted.example',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: 'subject=google-a',
+      }),
+      env as never
+    );
+    expect(response.status).toBe(403);
   });
 
   it('allows a verified Google browser to revoke its own Apple connection without an MCP write grant', async () => {
