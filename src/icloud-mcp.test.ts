@@ -18,6 +18,8 @@ import {
   createJournalRecord,
   deleteJournalRecord,
   getJournalRecord,
+  journalZoneExists,
+  journalPage,
   logSavedFood,
   updateJournalRecord,
   recordKind,
@@ -103,6 +105,7 @@ function cloudFixture() {
     ['token-b-0', 'apple-b'],
     ['token-a-new', 'apple-a'],
   ]);
+  const zoneOwners = new Set(['apple-a', 'apple-b']);
   const requests: Array<{ path: string; owner: string }> = [];
   let counter = 0;
   vi.stubGlobal(
@@ -134,26 +137,41 @@ function cloudFixture() {
       const reply = (body: object) =>
         Response.json(body, { headers: { 'X-Apple-CloudKit-Web-Auth-Token': next } });
       if (path === 'users/current') return reply({ userRecordName: owner });
+      const zoneID = { zoneName: 'Sync', ownerRecordName: owner };
+      if (path === 'zones/list') return reply({ zones: zoneOwners.has(owner) ? [{ zoneID }] : [] });
       const body = JSON.parse(String(init?.body));
+      if (path === 'zones/modify') {
+        const expected = {
+          operations: [{ operationType: 'create', zone: { zoneID: { zoneName: 'Sync' } } }],
+        };
+        if (JSON.stringify(body) !== JSON.stringify(expected))
+          throw new Error('Unexpected zone creation.');
+        if (zoneOwners.has(owner)) return reply({ zones: [{ zoneID, serverErrorCode: 'EXISTS' }] });
+        zoneOwners.add(owner);
+        return reply({ zones: [{ zoneID }] });
+      }
       if (path === 'changes/zone') {
         if (
-          body.zones[0]?.zoneID?.ownerRecordName !== owner ||
+          body.zones[0]?.zoneID?.ownerRecordName !== undefined ||
           body.zones[0]?.zoneID?.zoneName !== 'Sync'
         ) {
           throw new Error('Unexpected zone owner.');
         }
+        if (!zoneOwners.has(owner))
+          return reply({ zones: [{ zoneID, serverErrorCode: 'ZONE_NOT_FOUND' }] });
         return reply({
           zones: [
             {
-              zoneID: body.zones[0].zoneID,
+              zoneID,
               records: [...records.get(owner)!.values()],
               moreComing: false,
             },
           ],
         });
       }
-      if (body.zoneID?.zoneName !== 'Sync' || body.zoneID?.ownerRecordName !== owner)
+      if (body.zoneID?.zoneName !== 'Sync' || body.zoneID?.ownerRecordName !== undefined)
         throw new Error('Unexpected zone owner.');
+      if (!zoneOwners.has(owner)) return reply({ serverErrorCode: 'ZONE_NOT_FOUND' });
       const zone = records.get(owner)!;
       if (path === 'records/lookup')
         return reply({
@@ -187,7 +205,7 @@ function cloudFixture() {
       throw new Error('Unrecognized CloudKit request.');
     })
   );
-  return { records, requests };
+  return { records, requests, zoneOwners };
 }
 
 function setup() {
@@ -373,6 +391,36 @@ describe('private iCloud MCP connection', () => {
     await expect(
       asA((client, owner) => getJournalRecord(client, owner, { kind: 'waterEntry', id }))
     ).rejects.toMatchObject({ code: 'reconnect_required' });
+  });
+
+  it('checks a missing journal without mutation and bootstraps only the paired private zone on confirmed creation', async () => {
+    const { env, pair, cloud } = setup();
+    cloud.zoneOwners.delete('apple-a');
+    cloud.zoneOwners.delete('apple-b');
+    await pair('google-a', 'web-a', 'token-a-0');
+    const asA = <T>(run: (client: ICloudClient, owner: string) => Promise<T>) =>
+      withICloudSession(env, 'google-a', run);
+    expect(await asA(journalZoneExists)).toBe(false);
+    await expect(asA(journalPage)).rejects.toMatchObject({
+      code: 'zone_not_found',
+      message: expect.stringContaining('No Calorie Sync zone exists'),
+    });
+    expect(cloud.requests.some(({ path }) => path === 'zones/modify')).toBe(false);
+    const input = {
+      kind: 'waterEntry' as const,
+      id,
+      data: { timestamp, millilitres: 250 },
+      confirm: true as const,
+    };
+    const saved = await asA((client, owner) => createJournalRecord(client, owner, input));
+    expect(saved.data).toEqual(input.data);
+    expect(await asA(journalZoneExists)).toBe(true);
+    expect(await asA((client, owner) => createJournalRecord(client, owner, input))).toEqual(saved);
+    expect(cloud.requests.filter(({ path }) => path === 'zones/modify')).toEqual([
+      { path: 'zones/modify', owner: 'apple-a' },
+    ]);
+    expect(cloud.zoneOwners.has('apple-b')).toBe(false);
+    expect(await asA(journalPage)).toMatchObject({ records: [saved] });
   });
 
   it('serializes a user’s single-use session and logs saved food with scaled nutrition and atomic last-used update', async () => {
