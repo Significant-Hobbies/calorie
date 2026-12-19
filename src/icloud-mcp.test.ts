@@ -5,6 +5,8 @@ import type { ICloudClient } from './server/icloud-client';
 import {
   authorizeICloudPairing,
   beginICloudPairing,
+  browserICloudConnections,
+  disconnectBrowserICloud,
   disconnectICloud,
   finishICloudPairing,
   iCloudConnectionStatus,
@@ -45,6 +47,9 @@ function database() {
         return {
           async first() {
             return statement.get(...args) ?? null;
+          },
+          async all() {
+            return { results: statement.all(...args) };
           },
           async run() {
             return { meta: { changes: Number(statement.run(...args).changes) } };
@@ -242,6 +247,7 @@ describe('private iCloud MCP connection', () => {
       env as never
     );
     expect(response.status).toBe(200);
+    expect(response.headers.get('Referrer-Policy')).toBe('strict-origin');
     expect(await response.text()).toContain('Review Apple Account');
     expect(cloud.requests).toHaveLength(0);
     const forged = await app.fetch(
@@ -258,6 +264,18 @@ describe('private iCloud MCP connection', () => {
     );
     expect(forged.status).toBe(403);
     expect(await iCloudConnectionStatus(env, 'google-a')).toEqual({ connected: false });
+  });
+
+  it('allows a verified Google browser to revoke its own Apple connection without an MCP write grant', async () => {
+    const { env, pair } = setup();
+    await pair('google-a', 'web-a', 'token-a-0');
+    expect(await browserICloudConnections(env, 'web-b')).toEqual([]);
+    await expect(disconnectBrowserICloud(env, 'web-b', 'google-a')).rejects.toMatchObject({
+      code: 'invalid_pairing',
+    });
+    expect(await browserICloudConnections(env, 'web-a')).toEqual(['google-a']);
+    expect(await disconnectBrowserICloud(env, 'web-a', 'google-a')).toEqual({ connected: false });
+    expect(await browserICloudConnections(env, 'web-a')).toEqual([]);
   });
 
   it('creates, retries, edits and tombstones actual native payloads while rotating tokens across calls', async () => {

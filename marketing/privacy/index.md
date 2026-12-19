@@ -25,7 +25,7 @@ Recent versions sync your journal through your private iCloud database when you 
 
 ## Optional MCP connection
 
-When private iCloud MCP access is enabled, you can authorize your connected Google identity and the Apple Account used for your Calorie journal. Calorie stores the associated account identifiers and an encrypted, rotating Apple web session credential in Cloudflare D1. Requested journal records and changes pass through the MCP service to or from your private iCloud database. The MCP service does not keep a second copy of the journal. Journal content may be shared with your chosen MCP client when you request it. Writes require a separate OAuth permission and confirmation. Disconnecting the iCloud connection removes the stored pairing and credential, and your Apple sign-in may need periodic renewal.
+When private iCloud MCP access is enabled, you can authorize your connected Google identity and the Apple Account used for your Calorie journal. Calorie stores the associated account identifiers and an encrypted, rotating Apple web session credential in Cloudflare D1. Requested journal records and changes pass through the MCP service to or from your private iCloud database. The MCP service does not keep a second copy of the journal. Journal content may be shared with your chosen MCP client when you request it. Writes require a separate OAuth permission and confirmation. Disconnecting the iCloud connection removes the stored pairing and credential, and your Apple sign-in may need periodic renewal. You can disconnect through the Calorie account verification page even if you granted only read access.
 
 ## Account and service data
 

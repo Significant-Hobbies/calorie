@@ -255,6 +255,29 @@ export async function disconnectICloud(env: ICloudBindings, subject: string) {
   return { connected: false };
 }
 
+export async function browserICloudConnections(env: ICloudBindings, browserUserId: string) {
+  const { db } = cloudKitConfig(env);
+  const result = await db
+    .prepare(
+      `SELECT accountId AS subject FROM account WHERE userId = ? AND providerId = 'google'
+     AND (EXISTS (SELECT 1 FROM mcp_icloud_connections WHERE subject = accountId)
+       OR EXISTS (SELECT 1 FROM mcp_icloud_pairings WHERE subject = accountId))`
+    )
+    .bind(browserUserId)
+    .all<{ subject: string }>();
+  return result.results.map(({ subject }) => subject);
+}
+
+export async function disconnectBrowserICloud(
+  env: ICloudBindings,
+  browserUserId: string,
+  subject: string
+) {
+  if (!(await browserICloudConnections(env, browserUserId)).includes(subject))
+    throw invalidPairing();
+  return disconnectICloud(env, subject);
+}
+
 export async function withICloudSession<T>(
   env: ICloudBindings,
   subject: string,

@@ -36,6 +36,11 @@ app.use('*', async (c, next) => {
   const path = new URL(c.req.url).pathname;
   if (!path.startsWith('/api/') && !path.startsWith('/v1/')) return;
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) c.header(name, value);
+  // The Apple callback contains a short-lived credential in its query string.
+  // Send only the origin in referrers while preserving the Origin header on form POSTs.
+  if (path === '/api/icloud/connect' || path.startsWith('/api/icloud/connect/')) {
+    c.header('Referrer-Policy', 'strict-origin');
+  }
   // Read-only GETs set their own Cache-Control via conditionalJson; everything
   // else stays no-store.
   if (!c.res.headers.has('Cache-Control')) c.header('Cache-Control', 'no-store');
