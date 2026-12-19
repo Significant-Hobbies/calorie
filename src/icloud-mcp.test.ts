@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ICloudClient } from './server/icloud-client';
+import { appleLoginUrl, type ICloudClient } from './server/icloud-client';
 import {
   authorizeICloudPairing,
   beginICloudPairing,
@@ -31,6 +31,18 @@ const origin = 'https://calorie.significanthobbies.com';
 const issuer = 'https://test-fleet.us.auth0.com/';
 const audience = 'https://mcp.significanthobbies.com/calorie/mcp';
 const timestamp = '2026-12-19T10:00:00Z';
+
+it('uses Worker-compatible manual redirects and rejects HTTP redirect responses', async () => {
+  const request = vi.fn(async (_url: URL, init?: RequestInit) => {
+    expect(init?.redirect).toBe('manual');
+    return Response.redirect('https://untrusted.example/', 302);
+  });
+  vi.stubGlobal('fetch', request);
+  await expect(appleLoginUrl('test-api-identifier')).rejects.toMatchObject({
+    code: 'apple_sign_in_unavailable',
+  });
+  expect(request).toHaveBeenCalledTimes(1);
+});
 
 function database() {
   const sql = new DatabaseSync(':memory:');
