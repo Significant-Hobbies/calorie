@@ -87,7 +87,7 @@ const schemas = {
       .regex(/^([01]\d|2[0-3]):[0-5]\d$/u)
       .nullish(),
     sleepHours: positive.max(24).nullish(),
-    fastingThresholdHours: positive.nullish(),
+    fastingThresholdHours: z.number().int().positive().nullish(),
     dailyActionOrder: z.array(text).max(30).nullish(),
     dailyActionHidden: z.array(text).max(30).nullish(),
     onboardingComplete: z.boolean().nullish(),

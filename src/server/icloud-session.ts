@@ -78,7 +78,7 @@ export async function beginICloudPairing(env: ICloudBindings, subject: string) {
       `INSERT INTO mcp_icloud_pairings (ticket_hash, subject, expires_at)
      VALUES (?, ?, ?) ON CONFLICT(subject) DO UPDATE SET
      ticket_hash = excluded.ticket_hash, expires_at = excluded.expires_at, browser_hash = NULL,
-     google_verified = 0`
+     google_verified = 0, pending_apple_owner = NULL, pending_apple_token = NULL, confirmation_hash = NULL`
     )
     .bind(await digest(ticket), subject, expiresAt)
     .run();
@@ -131,15 +131,25 @@ function invalidPairing() {
   );
 }
 
-export async function finishICloudPairing(env: ICloudBindings, browser: string, token: string) {
+// Only the authenticated browser can stage an Apple credential. Its identity
+// must still be confirmed in a separate same-origin POST before it becomes usable.
+export async function stageICloudPairing(
+  env: ICloudBindings,
+  browser: string,
+  token: string,
+  browserUserId: string
+) {
   const { db, apiToken, secret } = cloudKitConfig(env);
   if (!PAIRING_TOKEN.test(browser) || !token || token.length > 8192) throw invalidPairing();
   const hash = await digest(browser);
   const pairing = await db
     .prepare(
-      'SELECT subject FROM mcp_icloud_pairings WHERE browser_hash = ? AND expires_at > ? AND google_verified = 1'
+      `SELECT subject FROM mcp_icloud_pairings WHERE browser_hash = ? AND expires_at > ? AND google_verified = 1
+       AND pending_apple_owner IS NULL AND EXISTS (
+         SELECT 1 FROM account WHERE userId = ? AND providerId = 'google' AND accountId = subject
+       )`
     )
-    .bind(hash, Date.now())
+    .bind(hash, Date.now(), browserUserId)
     .first<{ subject: string }>();
   if (!pairing) throw invalidPairing();
   // Apple, rather than request data or the Google login, establishes the CloudKit owner.
@@ -147,22 +157,63 @@ export async function finishICloudPairing(env: ICloudBindings, browser: string, 
   const client = new ICloudClient(apiToken, token, async (next) => {
     session.token = next ?? '';
   });
-  const cloudOwner = await client.currentOwner();
+  const account = await client.currentAccount();
   const encrypted = await encrypt(secret, pairing.subject, session.token);
+  const confirmation = randomTicket();
+  const staged = await db
+    .prepare(
+      `UPDATE mcp_icloud_pairings SET pending_apple_owner = ?, pending_apple_token = ?, confirmation_hash = ?
+     WHERE browser_hash = ? AND expires_at > ? AND subject = ? AND google_verified = 1
+     AND pending_apple_owner IS NULL AND EXISTS (
+        SELECT 1 FROM account WHERE userId = ? AND providerId = 'google' AND accountId = subject
+     )`
+    )
+    .bind(
+      account.owner,
+      encrypted,
+      await digest(confirmation),
+      hash,
+      Date.now(),
+      pairing.subject,
+      browserUserId
+    )
+    .run();
+  if (staged.meta.changes !== 1) throw invalidPairing();
+  return { confirmation, displayName: account.name, ownerHint: account.owner.slice(-8) };
+}
+
+export async function finishICloudPairing(
+  env: ICloudBindings,
+  browser: string,
+  confirmation: string,
+  browserUserId: string
+) {
+  const { db } = cloudKitConfig(env);
+  if (!PAIRING_TOKEN.test(browser) || !PAIRING_TOKEN.test(confirmation)) throw invalidPairing();
+  const hash = await digest(browser);
+  const confirmationHash = await digest(confirmation);
   const now = Date.now();
   const [saved] = await db.batch([
     db
       .prepare(
         `INSERT INTO mcp_icloud_connections (subject, cloudkit_owner, encrypted_token)
-       SELECT subject, ?, ? FROM mcp_icloud_pairings WHERE browser_hash = ? AND expires_at > ? AND google_verified = 1
+       SELECT subject, pending_apple_owner, pending_apple_token FROM mcp_icloud_pairings
+       WHERE browser_hash = ? AND confirmation_hash = ? AND expires_at > ? AND google_verified = 1
+       AND pending_apple_owner IS NOT NULL AND pending_apple_token IS NOT NULL AND EXISTS (
+         SELECT 1 FROM account WHERE userId = ? AND providerId = 'google' AND accountId = subject
+       )
        ON CONFLICT DO UPDATE SET encrypted_token = excluded.encrypted_token,
        lease_id = NULL, lease_until = 0
        WHERE mcp_icloud_connections.subject = excluded.subject
        AND mcp_icloud_connections.cloudkit_owner = excluded.cloudkit_owner
        AND (lease_id IS NULL OR lease_until <= ?)`
       )
-      .bind(cloudOwner, encrypted, hash, now, now),
-    db.prepare('DELETE FROM mcp_icloud_pairings WHERE browser_hash = ?').bind(hash),
+      .bind(hash, confirmationHash, now, browserUserId, now),
+    db
+      .prepare(
+        "DELETE FROM mcp_icloud_pairings WHERE browser_hash = ? AND confirmation_hash = ? AND EXISTS (SELECT 1 FROM account WHERE userId = ? AND providerId = 'google' AND accountId = subject)"
+      )
+      .bind(hash, confirmationHash, browserUserId),
   ]);
   if (saved.meta.changes !== 1) {
     throw new ICloudError(

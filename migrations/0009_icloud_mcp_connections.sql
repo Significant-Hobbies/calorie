@@ -13,7 +13,10 @@ CREATE TABLE mcp_icloud_pairings (
     subject TEXT NOT NULL UNIQUE,
     expires_at INTEGER NOT NULL,
     browser_hash TEXT UNIQUE,
-    google_verified INTEGER NOT NULL DEFAULT 0 CHECK (google_verified IN (0, 1))
+    google_verified INTEGER NOT NULL DEFAULT 0 CHECK (google_verified IN (0, 1)),
+    pending_apple_owner TEXT,
+    pending_apple_token TEXT,
+    confirmation_hash TEXT
 );
 
 CREATE INDEX mcp_icloud_pairings_expiry ON mcp_icloud_pairings(expires_at);

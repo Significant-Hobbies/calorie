@@ -10,6 +10,7 @@ import {
   finishICloudPairing,
   iCloudConnectionStatus,
   openICloudPairing,
+  stageICloudPairing,
   withICloudSession,
 } from '../server/icloud-session';
 import {
@@ -102,7 +103,7 @@ const tools: Record<string, Tool> = {
     'Disconnect the stored Apple session and cancel pending pairing links. Requires confirmation.',
     confirmed,
     (c, subject) => disconnectICloud(c.env, subject),
-    false,
+    true,
     true
   ),
   get_daily_nutrition: journalTool(
@@ -324,8 +325,8 @@ function browserPage(content: string, status = 200, cookie?: string) {
   );
 }
 
-function pairingCookie(value: string, maxAge: number) {
-  return `${COOKIE}=${value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
+function pairingCookie(value: string, maxAge: number, sameSite = 'Lax') {
+  return `${COOKIE}=${value}; Path=/; Secure; HttpOnly; SameSite=${sameSite}; Max-Age=${maxAge}`;
 }
 
 function browserPairing(c: AppContext) {
@@ -386,11 +387,13 @@ async function verifyBrowserGoogle(c: AppContext) {
       headers: c.req.raw.headers,
     });
     if (!session?.user.id) throw new ICloudError('invalid_pairing', 'Sign in with Google first.');
-    const redirect = await authorizeICloudPairing(c.env, browserTicket(c), session.user.id);
+    const browser = browserTicket(c);
+    const redirect = await authorizeICloudPairing(c.env, browser, session.user.id);
     return new Response(null, {
       status: 303,
       headers: {
         Location: redirect,
+        'Set-Cookie': pairingCookie(browser, 600, 'Strict'),
         'Cache-Control': 'no-store',
         'Referrer-Policy': 'no-referrer',
       },
@@ -404,11 +407,67 @@ async function verifyBrowserGoogle(c: AppContext) {
   }
 }
 
-async function finishBrowserPairing(c: AppContext) {
-  const browser = browserTicket(c);
+function escapeHtml(value: string) {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function appleCallback(c: AppContext) {
   const token = c.req.query('ckWebAuthToken') ?? '';
+  if (!token || token.length > 8192)
+    return browserPage('<p>Apple sign-in did not finish. Start a new connection.</p>', 400);
+  // Apple uses a fixed callback URL. Never attach a credential from a GET URL
+  // to a user's pairing: the user must submit the same-origin verification form.
+  return browserPage(
+    `<p>Apple returned an authorization. Continue only if you just signed in to the Apple Account you use with Calorie.</p><form method="post" action="/api/icloud/connect/apple"><input type="hidden" name="token" value="${escapeHtml(token)}"><button type="submit">Review Apple Account</button></form>`
+  );
+}
+
+async function browserUserId(c: AppContext) {
+  const session = await createAuth(c.env, c.req.url).api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user.id)
+    throw new ICloudError('invalid_pairing', 'Verify your Google account first.');
+  return session.user.id;
+}
+
+async function reviewApplePairing(c: AppContext) {
+  if (c.req.header('Origin') !== ORIGIN)
+    return browserPage('<p>Open the connection link from Calorie MCP.</p>', 403);
   try {
-    await finishICloudPairing(c.env, browser, token);
+    const form = await c.req.parseBody();
+    const token = typeof form.token === 'string' ? form.token : '';
+    const account = await stageICloudPairing(
+      c.env,
+      browserTicket(c),
+      token,
+      await browserUserId(c)
+    );
+    const identity = account.displayName
+      ? escapeHtml(account.displayName)
+      : 'The Apple Account selected during sign-in';
+    return browserPage(
+      `<p><strong>${identity}</strong> (iCloud identifier ending ${escapeHtml(account.ownerHint)})</p><p>Confirm only if this is the Apple Account you use in Calorie. This allows your connected Calorie MCP to access that private journal.</p><form method="post" action="/api/icloud/connect/confirm"><input type="hidden" name="confirmation" value="${escapeHtml(account.confirmation)}"><button type="submit">Confirm this Apple Account</button></form>`
+    );
+  } catch {
+    return browserPage(
+      '<p>Could not verify this Apple Account. Start a new connection from the MCP.</p>',
+      400,
+      pairingCookie('', 0)
+    );
+  }
+}
+
+async function finishBrowserPairing(c: AppContext) {
+  if (c.req.header('Origin') !== ORIGIN)
+    return browserPage('<p>Open the connection link from Calorie MCP.</p>', 403);
+  try {
+    const form = await c.req.parseBody();
+    const confirmation = typeof form.confirmation === 'string' ? form.confirmation : '';
+    await finishICloudPairing(c.env, browserTicket(c), confirmation, await browserUserId(c));
     return new Response(null, {
       status: 303,
       headers: {
@@ -436,7 +495,9 @@ export function registerICloudMcpRoutes(app: App) {
   app.get('/api/icloud/connect', browserPairing);
   app.post('/api/icloud/connect', bodyLimit({ maxSize: 2048 }), startBrowserPairing);
   app.get('/api/icloud/connect/google', verifyBrowserGoogle);
-  app.get('/api/icloud/connect/callback', finishBrowserPairing);
+  app.get('/api/icloud/connect/callback', appleCallback);
+  app.post('/api/icloud/connect/apple', bodyLimit({ maxSize: 30_000 }), reviewApplePairing);
+  app.post('/api/icloud/connect/confirm', bodyLimit({ maxSize: 2048 }), finishBrowserPairing);
   app.get('/api/icloud/connect/done', () =>
     browserPage('<p>Return to your Calorie MCP conversation to check your iCloud connection.</p>')
   );

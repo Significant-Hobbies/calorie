@@ -9,6 +9,7 @@ import {
   finishICloudPairing,
   iCloudConnectionStatus,
   openICloudPairing,
+  stageICloudPairing,
   withICloudSession,
 } from './server/icloud-session';
 import {
@@ -187,7 +188,8 @@ function setup() {
   async function pair(subject: string, user: string, token: string) {
     const browser = await open(subject);
     await authorizeICloudPairing(env, browser, user);
-    await finishICloudPairing(env, browser, token);
+    const staged = await stageICloudPairing(env, browser, token, user);
+    await finishICloudPairing(env, browser, staged.confirmation, user);
     return browser;
   }
   return { sql, db, env, cloud, open, pair };
@@ -199,15 +201,23 @@ describe('private iCloud MCP connection', () => {
   it('requires matching Google browser identity, binds one Apple account, and consumes the pairing once', async () => {
     const { sql, env, open, pair } = setup();
     const browser = await open('google-a');
-    await expect(finishICloudPairing(env, browser, 'token-a-0')).rejects.toMatchObject({
+    await expect(stageICloudPairing(env, browser, 'token-a-0', 'web-a')).rejects.toMatchObject({
       code: 'invalid_pairing',
     });
     await expect(authorizeICloudPairing(env, browser, 'web-b')).rejects.toMatchObject({
       code: 'invalid_pairing',
     });
     await authorizeICloudPairing(env, browser, 'web-a');
-    await finishICloudPairing(env, browser, 'token-a-0');
-    await expect(finishICloudPairing(env, browser, 'token-a-new')).rejects.toMatchObject({
+    await expect(stageICloudPairing(env, browser, 'token-a-0', 'web-b')).rejects.toMatchObject({
+      code: 'invalid_pairing',
+    });
+    const staged = await stageICloudPairing(env, browser, 'token-a-0', 'web-a');
+    expect(await iCloudConnectionStatus(env, 'google-a')).toEqual({ connected: false });
+    await expect(
+      finishICloudPairing(env, browser, staged.confirmation, 'web-b')
+    ).rejects.toMatchObject({ code: 'account_mismatch' });
+    await finishICloudPairing(env, browser, staged.confirmation, 'web-a');
+    await expect(stageICloudPairing(env, browser, 'token-a-new', 'web-a')).rejects.toMatchObject({
       code: 'invalid_pairing',
     });
     await expect(pair('google-b', 'web-b', 'token-a-new')).rejects.toMatchObject({
@@ -218,6 +228,36 @@ describe('private iCloud MCP connection', () => {
     const row = sql.prepare('SELECT * FROM mcp_icloud_connections').get();
     expect(row?.cloudkit_owner).toBe('apple-a');
     expect(JSON.stringify(row)).not.toMatch(/token-a|rotated-/u);
+  });
+
+  it('does not attach a credential from an Apple callback GET or cross-origin POST', async () => {
+    const { env, cloud, open } = setup();
+    const browser = await open('google-a');
+    await authorizeICloudPairing(env, browser, 'web-a');
+    const cookie = `__Host-calorie-icloud-pairing=${browser}`;
+    const response = await app.fetch(
+      new Request(`${origin}/api/icloud/connect/callback?ckWebAuthToken=token-a-0`, {
+        headers: { Cookie: cookie },
+      }),
+      env as never
+    );
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('Review Apple Account');
+    expect(cloud.requests).toHaveLength(0);
+    const forged = await app.fetch(
+      new Request(`${origin}/api/icloud/connect/apple`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          Origin: 'https://untrusted.example',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: 'token=token-a-0',
+      }),
+      env as never
+    );
+    expect(forged.status).toBe(403);
+    expect(await iCloudConnectionStatus(env, 'google-a')).toEqual({ connected: false });
   });
 
   it('creates, retries, edits and tombstones actual native payloads while rotating tokens across calls', async () => {
@@ -362,6 +402,21 @@ describe('private iCloud MCP connection', () => {
   it('writes remaining iOS journal kinds, preserves Unicode notes and erases connections when Google identity is deleted', async () => {
     const { sql, env, pair } = setup();
     await pair('google-a', 'web-a', 'token-a-0');
+    await expect(
+      withICloudSession(env, 'google-a', (client, owner) =>
+        createJournalRecord(client, owner, {
+          kind: 'profile',
+          data: {
+            name: 'Test',
+            goal: 'Maintain',
+            activity: 'Moderate',
+            waterTargetMillilitres: 2500,
+            fastingThresholdHours: 13.5,
+          },
+          confirm: true,
+        })
+      )
+    ).rejects.toThrow();
     const cases = [
       { kind: 'weightEntry', id, data: { date: timestamp, kilograms: 73.5 } },
       {
@@ -511,6 +566,11 @@ it('enforces delegated write at the actual MCP endpoint, validates confirmation,
     isError: true,
     structuredContent: { error: { code: 'insufficient_scope' } },
   });
+  expect(await call('disconnect_icloud', { confirm: true }, read)).toMatchObject({
+    isError: true,
+    structuredContent: { error: { code: 'insufficient_scope' } },
+  });
+  expect(await iCloudConnectionStatus(env, 'google-a')).toMatchObject({ connected: true });
   expect(await call('create_journal_record', { ...input, confirm: false }, write)).toMatchObject({
     isError: true,
     structuredContent: { error: { code: 'invalid_input' } },

@@ -59,7 +59,11 @@ async function fetchCloud(
   try {
     const response = await fetch(url, {
       method: body ? 'POST' : 'GET',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Origin: 'https://calorie.significanthobbies.com',
+      },
       body: body ? JSON.stringify(body) : undefined,
       redirect: 'error',
       signal: AbortSignal.timeout(8000),
@@ -124,11 +128,16 @@ export class ICloudClient {
     return data;
   }
 
-  async currentOwner(): Promise<string> {
+  async currentAccount() {
     const data = await this.request('users/current');
     if (typeof data.userRecordName !== 'string' || !data.userRecordName) {
       throw new ICloudError('invalid_response', 'Apple did not identify the iCloud account.');
     }
-    return data.userRecordName;
+    const name = [data.firstName, data.lastName]
+      .filter((part): part is string => typeof part === 'string')
+      .join(' ')
+      .trim()
+      .slice(0, 200);
+    return { owner: data.userRecordName, name };
   }
 }
