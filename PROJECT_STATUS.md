@@ -1,6 +1,6 @@
 # Calorie — PROJECT STATUS
 
-Last updated: 2026-09-09
+Last updated: 2026-12-19
 
 ## Why / What
 
@@ -32,6 +32,14 @@ full sets/reps workout-programming system.
 - Fleet deployment, accessibility, and UI standards
 
 ## Timeline
+
+- 2026-12-19 — prepared direct private iCloud access for Calorie MCP following
+  the native build 15 transition to iCloud. The product independently checks
+  delegated read/write consent, verifies the same Google identity before Apple
+  authorization, encrypts and rotates the Apple web session, and uses the native
+  Sync zone for typed journal record writes with change-tag conflict checks and
+  tombstones. Deployment, Apple web services activation, real-account pairing
+  and iPhone round-trip qualification remain pending.
 
 - 2026-09-09 — exact source `15c6aa1` passed CI 34335890509 (82 native
   tests, Release, 70.5574% coverage). Its signed Release artifact was installed

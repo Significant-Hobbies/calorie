@@ -4,7 +4,7 @@ description: "How Calorie handles local journal data, optional private cloud syn
 canonical: https://calorie.significanthobbies.com/privacy/
 product: "Calorie"
 status: "Internal TestFlight only. No public invite or App Store listing."
-last_updated: 2026-08-28
+last_updated: 2026-12-19
 ---
 
 # Your journal stays yours.
@@ -17,11 +17,15 @@ This static marketing site uses Microsoft Clarity to understand aggregate page u
 
 ## The default journal stays on your device
 
-Foods, entries, calories, carbs, protein, fibre, water, routine check-offs, weight, goals, and profile fields are stored locally on your iPhone or iPad. You can use the journal without creating an account.
+Foods, entries, calories, carbs, protein, fibre, water, routine check-offs, weight, goals, and profile fields are stored locally on your iPhone or iPad. Recent versions open the local journal with Sign in with Apple and remain usable offline.
 
 ## Optional private sync
 
-If you choose Sign in with Apple, Calorie can keep a private, user-scoped copy in Cloudflare D1. The service verifies the native app identity and does not expose one person’s foods or entries to another person. Sync is optional and is not required to open or use the local journal.
+Recent versions sync your journal through your private iCloud database when you enable sync. The previous version used a private, account-scoped journal in Cloudflare D1.
+
+## Optional MCP connection
+
+When private iCloud MCP access is enabled, you can authorize your connected Google identity and the Apple Account used for your Calorie journal. Calorie stores the associated account identifiers and an encrypted, rotating Apple web session credential in Cloudflare D1. Requested journal records and changes pass through the MCP service to or from your private iCloud database. The MCP service does not keep a second copy of the journal. Journal content may be shared with your chosen MCP client when you request it. Writes require a separate OAuth permission and confirmation. Disconnecting the iCloud connection removes the stored pairing and credential, and your Apple sign-in may need periodic renewal.
 
 ## Account and service data
 
@@ -41,7 +45,7 @@ Calorie is a personal tracking tool, not medical care. Do not use it for diagnos
 
 ## Effective date
 
-Last updated 28 August 2026. Material privacy changes will be reflected on this page before a public App Store release.
+Last updated 19 December 2026. Material privacy changes will be reflected on this page before a public App Store release.
 
 ## Product boundaries
 

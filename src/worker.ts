@@ -9,6 +9,7 @@ import { advertisePublic } from './public-readability.mjs';
 import { registerAccountRoutes } from './worker/account';
 import { registerAuthRoutes, registerSessionMiddleware } from './worker/auth';
 import { SECURITY_HEADERS } from './worker/http';
+import { registerICloudMcpRoutes } from './worker/icloud-mcp';
 import { registerJournalRoutes } from './worker/journal';
 import { registerMcpRoutes } from './worker/mcp';
 import { registerPersonalPlatformRoutes } from './worker/personal-platform';
@@ -53,6 +54,7 @@ registerAccountRoutes(app);
 registerJournalRoutes(app);
 registerReadRoutes(app);
 registerMcpRoutes(app);
+registerICloudMcpRoutes(app);
 registerPersonalPlatformRoutes(app);
 
 app.notFound((c) => {

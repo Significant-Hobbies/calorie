@@ -14,6 +14,7 @@ export type AuthBindings = {
   GOOGLE_CLIENT_SECRET?: string;
   AUTH0_ISSUER?: string;
   AUTH0_MCP_AUDIENCE?: string;
+  CLOUDKIT_API_TOKEN?: string;
   APPLE_CLIENT_ID?: string;
   APPLE_CLIENT_SECRET?: string;
   APPLE_APP_BUNDLE_IDENTIFIER?: string;

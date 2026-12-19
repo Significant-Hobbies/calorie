@@ -57,6 +57,14 @@ export async function verifyCalorieAuth0Subject(
   env: Pick<AuthBindings, 'AUTH0_ISSUER' | 'AUTH0_MCP_AUDIENCE'>,
   keys?: JwksOptions['keys']
 ): Promise<string | null> {
+  return (await verifyCalorieAuth0Grant(token, env, keys))?.googleId ?? null;
+}
+
+export async function verifyCalorieAuth0Grant(
+  token: string,
+  env: Pick<AuthBindings, 'AUTH0_ISSUER' | 'AUTH0_MCP_AUDIENCE'>,
+  keys?: JwksOptions['keys']
+): Promise<{ googleId: string; delegatedRead: boolean; delegatedWrite: boolean } | null> {
   const issuer = auth0Issuer(env.AUTH0_ISSUER);
   const audience = exactAudience(env.AUTH0_MCP_AUDIENCE);
   if (!issuer || !audience) return null;
@@ -85,7 +93,12 @@ export async function verifyCalorieAuth0Subject(
       !permissions.has(REQUIRED_SCOPE)
     )
       return null;
-    return match[1] ?? null;
+    const delegated = new Set(typeof payload.scope === 'string' ? stringClaims(payload.scope) : []);
+    return {
+      googleId: match[1],
+      delegatedRead: delegated.has(REQUIRED_SCOPE),
+      delegatedWrite: delegated.has(REQUIRED_SCOPE) && delegated.has('calorie.write'),
+    };
   } catch {
     return null;
   }
