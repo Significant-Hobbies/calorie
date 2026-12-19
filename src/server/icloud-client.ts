@@ -65,9 +65,13 @@ async function fetchCloud(
         Origin: 'https://calorie.significanthobbies.com',
       },
       body: body ? JSON.stringify(body) : undefined,
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(8000),
     });
+    // Never send the single-use web authentication token to a redirect target.
+    if (response.status >= 300 && response.status < 400) {
+      throw new ICloudError('upstream_error', 'iCloud returned an unexpected redirect.');
+    }
     return { response, data: cloudObject(await response.json()) };
   } catch {
     throw new ICloudError('upstream_error', 'iCloud did not return a usable response.');
@@ -76,9 +80,14 @@ async function fetchCloud(
 
 /** Apple's redirect is the only place where the browser enters credentials. */
 export async function appleLoginUrl(apiToken: string): Promise<string> {
-  const { data } = await fetchCloud(cloudUrl('users/current', apiToken));
+  let data: CloudObject;
+  try {
+    ({ data } = await fetchCloud(cloudUrl('users/current', apiToken)));
+  } catch {
+    throw new ICloudError('apple_sign_in_unavailable', 'Apple sign-in could not be reached.');
+  }
   if (data.serverErrorCode !== 'AUTHENTICATION_REQUIRED' || typeof data.redirectURL !== 'string') {
-    throw new ICloudError('upstream_error', 'Apple sign-in is unavailable.');
+    throw new ICloudError('apple_sign_in_unavailable', 'Apple sign-in is unavailable.');
   }
   const url = new URL(data.redirectURL);
   if (
@@ -88,7 +97,10 @@ export async function appleLoginUrl(apiToken: string): Promise<string> {
     url.password ||
     url.port
   ) {
-    throw new ICloudError('upstream_error', 'Apple returned an invalid sign-in redirect.');
+    throw new ICloudError(
+      'apple_sign_in_unavailable',
+      'Apple returned an invalid sign-in redirect.'
+    );
   }
   return url.href;
 }

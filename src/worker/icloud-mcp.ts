@@ -413,7 +413,14 @@ async function verifyBrowserGoogle(c: AppContext) {
         'Referrer-Policy': 'strict-origin',
       },
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof ICloudError && error.code === 'apple_sign_in_unavailable') {
+      return browserPage(
+        `<p>Google account verified. ${escapeHtml(error.message)} Start a new connection from the MCP to retry.</p>`,
+        502,
+        pairingCookie('', 0)
+      );
+    }
     return browserPage(
       '<p>Use the same Google account as your connected Calorie MCP. Start a new connection.</p>',
       403,
