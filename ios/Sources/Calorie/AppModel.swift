@@ -29,7 +29,7 @@ final class AppModel {
     private(set) var isSyncing = false
     private(set) var forceCalorieOnboarding = false
     private(set) var mcpRenewalNotice: String?
-    private var mcpRenewalForegroundActive = false
+    private(set) var mcpRenewalForegroundActive = false
     private var mcpRenewalForegroundGeneration = UUID()
 
     private let store: CalorieStore

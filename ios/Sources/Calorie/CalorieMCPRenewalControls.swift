@@ -96,6 +96,7 @@ struct CalorieMCPRenewalControls: View {
                     .accessibilityIdentifier("calorie.mcp-renewal.message")
             }
         }
+        .task { if !isDemo { await controller.refreshStatus() } }
         .onChange(of: controller.status.state) { _, state in
             if state == .enrolled { enrollmentCode = "" }
         }

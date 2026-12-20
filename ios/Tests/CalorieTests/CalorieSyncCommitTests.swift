@@ -257,8 +257,6 @@ final class CalorieSyncCommitTests: XCTestCase {
         previous.cloudAccountID = "old-owner"
         try await f.store.save(previous)
         await f.model.load()
-        f.model.setMCPRenewalForegroundActive(true)
-
         await f.model.syncNow()
         XCTAssertTrue(f.model.needsCloudConfirmation)
         let remoteBefore = await f.transport.remoteRecords()
@@ -298,6 +296,7 @@ final class CalorieSyncCommitTests: XCTestCase {
         previous.cloudAccountID = "old-owner"
         try await f.store.save(previous)
         await f.model.load()
+        f.model.setMCPRenewalForegroundActive(true)
 
         do {
             try await f.model.validateMCPRenewalAccess()

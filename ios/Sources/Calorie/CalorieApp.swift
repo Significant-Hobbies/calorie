@@ -71,6 +71,11 @@ struct CalorieApp: App {
                                 try await model.validateMCPRenewalAccess()
                                 guard !Task.isCancelled, shouldRenewMCPAccess else { return }
                                 await mcpRenewal.renewIfNeeded(minimumInterval: 15 * 60)
+                            } catch is CancellationError {
+                                if Task.isCancelled || !shouldRenewMCPAccess { return }
+                                do { try await Task.sleep(for: .seconds(1)) }
+                                catch { return }
+                                continue
                             } catch {
                                 // AppModel reports a safe journal-access notice.
                             }
@@ -113,7 +118,7 @@ struct CalorieApp: App {
     }
 
     private var shouldRenewMCPAccess: Bool {
-        !isFixture && access.state == .authorized && scenePhase == .active && model.hasLoadedDocument && !model.needsCloudConfirmation
+        !isFixture && access.state == .authorized && model.mcpRenewalForegroundActive && model.hasLoadedDocument && !model.needsCloudConfirmation
     }
 
     @ViewBuilder
