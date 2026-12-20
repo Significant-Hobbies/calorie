@@ -257,7 +257,6 @@ final class CalorieSyncCommitTests: XCTestCase {
         previous.cloudAccountID = "old-owner"
         try await f.store.save(previous)
         await f.model.load()
-
         await f.model.syncNow()
         XCTAssertTrue(f.model.needsCloudConfirmation)
         let remoteBefore = await f.transport.remoteRecords()
@@ -288,6 +287,60 @@ final class CalorieSyncCommitTests: XCTestCase {
         XCTAssertEqual(f.model.document.syncState, .synced)
         let resumed = await f.transport.remoteRecords()
         XCTAssertEqual(resumed.filter { $0.name.hasPrefix("water-") }.count, 2)
+    }
+
+    func testMCPRenewalRequiresTheExistingExplicitJournalOwner() async throws {
+        let f = try CommitFixture(verifyCloudOwner: true, useCloudKit: true)
+        defer { f.cleanup() }
+        var previous = CalorieDocument(waterEntries: [WaterEntry(timestamp: .now, millilitres: 250)])
+        previous.cloudAccountID = "old-owner"
+        try await f.store.save(previous)
+        await f.model.load()
+        f.model.setMCPRenewalForegroundActive(true)
+
+        do {
+            try await f.model.validateMCPRenewalAccess()
+            XCTFail("Renewal must not establish a new native iCloud owner")
+        } catch CalorieCloudOwner.AccessError.confirmationRequired {}
+        let ownerURL = f.root.appending(path: "owner")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ownerURL.path))
+
+        await f.model.syncNow(confirmExistingJournal: true)
+        try await f.model.validateMCPRenewalAccess()
+        XCTAssertEqual(try Data(contentsOf: ownerURL), Data("initial-icloud-owner".utf8))
+        XCTAssertNil(f.model.mcpRenewalNotice)
+
+        // A background and foreground transition during the asynchronous
+        // owner check invalidates the original enrollment/renewal operation.
+        let model = f.model
+        await f.currentOwner.onLookup {
+            await model.setMCPRenewalForegroundActive(false)
+            await model.setMCPRenewalForegroundActive(true)
+        }
+        do {
+            try await f.model.validateMCPRenewalAccess()
+            XCTFail("Renewal must not start after a foreground transition")
+        } catch is CancellationError {}
+        await f.currentOwner.onLookup(nil)
+        try await f.model.validateMCPRenewalAccess()
+
+        await f.currentOwner.setID("different-icloud-owner")
+        do {
+            try await f.model.validateMCPRenewalAccess()
+            XCTFail("Renewal must reject a different Apple Account")
+        } catch CalorieCloudOwner.AccessError.differentAccount {}
+        XCTAssertEqual(try Data(contentsOf: ownerURL), Data("initial-icloud-owner".utf8))
+        XCTAssertNotNil(f.model.mcpRenewalNotice)
+
+        await f.currentOwner.setID("initial-icloud-owner")
+        try await f.model.validateMCPRenewalAccess()
+        XCTAssertNil(f.model.mcpRenewalNotice)
+
+        f.model.setCloudAccess(false)
+        do {
+            try await f.model.validateMCPRenewalAccess()
+            XCTFail("A revoked local account must not renew MCP access")
+        } catch CalorieCloudOwner.AccessError.confirmationRequired {}
     }
 
     func testOpeningLocallyInvalidatesAnOutstandingRestore() async throws {
@@ -397,14 +450,14 @@ private final class CommitFixture {
     let bookkeepingURL: URL
     let currentOwner = FakeCloudOwner()
 
-    init(verifyCloudOwner: Bool = false) throws {
+    init(verifyCloudOwner: Bool = false, useCloudKit: Bool = false) throws {
         let store = CalorieStore(fileURL: root.appending(path: "journal.json"))
         self.store = store
         let transport = FakeTransport()
         self.transport = transport
         bookkeepingURL = root.appending(path: "sync/mirror.json")
         let owner = verifyCloudOwner ? CalorieCloudOwner(fileURL: root.appending(path: "owner")) { [currentOwner] in
-            await currentOwner.id
+            await currentOwner.lookup()
         } : nil
         let syncTransport: any MirrorTransport
         if let owner {
@@ -416,7 +469,7 @@ private final class CommitFixture {
             transports: [syncTransport],
             store: MirrorBookkeepingStore(fileURL: bookkeepingURL)
         )
-        model = AppModel(store: store, mirror: runtime, cloudOwner: owner)
+        model = AppModel(store: store, useCloudKit: useCloudKit, mirror: runtime, cloudOwner: owner)
         model.setCloudAccess(true)
     }
 
@@ -427,7 +480,13 @@ private final class CommitFixture {
 
 private actor FakeCloudOwner {
     private(set) var id = "initial-icloud-owner"
+    private var lookupAction: (@Sendable () async -> Void)?
     func setID(_ id: String) { self.id = id }
+    func onLookup(_ action: (@Sendable () async -> Void)?) { lookupAction = action }
+    func lookup() async -> String {
+        await lookupAction?()
+        return id
+    }
 }
 
 private actor FakeTransport: MirrorTransport {

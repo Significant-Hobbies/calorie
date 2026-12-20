@@ -307,6 +307,34 @@ final class CalorieUITests: XCTestCase {
         }
     }
 
+    func testMCPRenewalSettingsRequiresExplicitConsent() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--fresh-demo", "--you-demo", "--mcp-renewal-demo", "-calorie-illustrated-onboarding-seen-v1", "YES"]
+        app.launch()
+        let code = app.secureTextFields["calorie.mcp-renewal.code"]
+        let connect = app.buttons["calorie.mcp-renewal.connect"]
+        for _ in 0..<4 where !connect.isHittable { app.swipeDown() }
+        for _ in 0..<6 where !connect.isHittable { app.swipeUp() }
+        XCTAssertTrue(code.isHittable)
+        XCTAssertFalse(connect.isEnabled)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "ChatGPT access settings"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        code.tap()
+        code.typeText(String(repeating: "a", count: 64))
+        for _ in 0..<3 where !connect.isHittable { app.swipeUp() }
+        XCTAssertTrue(connect.isEnabled)
+        connect.tap()
+        XCTAssertTrue(app.buttons.ci("Allow renewal").waitForExistence(timeout: 3))
+        let cancel = app.buttons.ci("Cancel")
+        XCTAssertTrue(cancel.isHittable)
+        cancel.tap()
+        XCTAssertFalse(app.buttons.ci("Allow renewal").exists)
+        XCTAssertTrue(connect.waitForExistence(timeout: 3))
+    }
+
     func testFoodsExposeEditAndArchiveActions() {
         let app = XCUIApplication()
         app.launchArguments = ["--fresh-demo", "-calorie-illustrated-onboarding-seen-v1", "YES"]

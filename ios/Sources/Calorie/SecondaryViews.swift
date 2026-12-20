@@ -1,5 +1,6 @@
 import CalorieCore
 import Charts
+import PersonalSyncKit
 import SaaSMakerUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -429,6 +430,7 @@ struct YouView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     var recoveryOnly = false
     @Environment(AppModel.self) private var model
+    @Environment(ICloudDeviceRenewalController.self) private var mcpRenewal: ICloudDeviceRenewalController?
     @Environment(\.colorScheme) private var colorScheme
     @State private var isProfilePresented = false
     @State private var isImporterPresented = false
@@ -440,6 +442,14 @@ struct YouView: View {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
         return "\(version) (\(build))"
+    }
+
+    private var showsMCPRenewalDemo: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("--mcp-renewal-demo")
+        #else
+        false
+        #endif
     }
 
     var body: some View {
@@ -501,6 +511,11 @@ struct YouView: View {
                 youSection("iCloud") {
                     accountControls
                 }
+                if let mcpRenewal {
+                    youSection("ChatGPT access") {
+                        CalorieMCPRenewalControls(controller: mcpRenewal)
+                    }
+                }
                 }
                 youSection("Your data") {
                     if !recoveryOnly {
@@ -526,7 +541,7 @@ struct YouView: View {
             }
             .padding(18)
         }
-        .defaultScrollAnchor(.top)
+        .defaultScrollAnchor(showsMCPRenewalDemo ? .bottom : .top)
         .botanicalBackground()
         .navigationBarHidden(true)
         .sheet(isPresented: $isProfilePresented) { ProfileEditorView() }
