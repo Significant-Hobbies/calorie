@@ -22,7 +22,7 @@ packages:
     from: 0.1.14
   PersonalSyncKit:
     url: https://github.com/Significant-Hobbies/significanthobbies.git
-    revision: 8e215d811b85695326e3c3b1af5c6c4f957992ee
+    revision: d430bab51077e57258a4187f993f9de5791c3b29
 targets:
   CalorieCore:
     type: framework
