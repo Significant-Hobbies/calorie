@@ -1,6 +1,7 @@
 import AuthenticationServices
 import CloudKit
 import CalorieCore
+import PersonalSyncKit
 import SaaSMakerUI
 import SwiftUI
 
@@ -9,6 +10,7 @@ struct CalorieApp: App {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var access = CalorieAccountAccess()
+    @State private var mcpRenewal = ICloudDeviceRenewalController(product: .calorie)
     #if DEBUG
     private let fixture: PersistentJournalFixture?
     @State private var model: AppModel
@@ -31,12 +33,14 @@ struct CalorieApp: App {
             content
                 .smTheme(CaloriePalette.theme(for: model.preferredColorScheme ?? colorScheme))
                 .environment(model)
+                .environment(isFixture && !showsMCPRenewalDemo ? nil : mcpRenewal)
                 .preferredColorScheme(isAuthorized ? model.preferredColorScheme : nil)
                 .task {
                     guard !isFixture else { return }
                     await access.refresh()
                 }
                 .onChange(of: scenePhase) { _, phase in
+                    if phase != .active { mcpRenewal.cancelCurrentOperation() }
                     guard phase == .active, !isFixture else { return }
                     Task {
                         await access.refresh()
@@ -44,15 +48,39 @@ struct CalorieApp: App {
                     }
                 }
                 .onChange(of: access.state) { _, state in
+                    if state != .authorized { mcpRenewal.cancelCurrentOperation() }
                     model.setCloudAccess(state == .authorized)
+                }
+                .onChange(of: shouldRenewMCPAccess) { _, enabled in
+                    if !enabled { mcpRenewal.cancelCurrentOperation() }
+                }
+                .task(id: shouldRenewMCPAccess) {
+                    guard shouldRenewMCPAccess else { return }
+                    await mcpRenewal.refreshStatus()
+                    while !Task.isCancelled, shouldRenewMCPAccess {
+                        if case .enrolled = mcpRenewal.status.state {
+                            do {
+                                try await model.validateMCPRenewalAccess()
+                                guard !Task.isCancelled, shouldRenewMCPAccess else { return }
+                                await mcpRenewal.renewIfNeeded(minimumInterval: 15 * 60)
+                            } catch {
+                                // A local account change or paused journal must
+                                // stop renewal until native iCloud access returns.
+                            }
+                        }
+                        do { try await Task.sleep(for: .seconds(10 * 60)) }
+                        catch { return }
+                    }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: ASAuthorizationAppleIDProvider.credentialRevokedNotification)) { _ in
                     guard !isFixture else { return }
+                    mcpRenewal.cancelCurrentOperation()
                     model.setCloudAccess(false)
                     access.revoke()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
                     guard access.state == .authorized, !isFixture else { return }
+                    mcpRenewal.cancelCurrentOperation()
                     model.invalidateSyncPasses()
                     Task { await model.refreshFromCloud() }
                 }
@@ -68,6 +96,18 @@ struct CalorieApp: App {
     }
 
     private var isAuthorized: Bool { isFixture || access.state == .authorized }
+
+    private var showsMCPRenewalDemo: Bool {
+        #if DEBUG
+        isDemo && ProcessInfo.processInfo.arguments.contains("--mcp-renewal-demo")
+        #else
+        false
+        #endif
+    }
+
+    private var shouldRenewMCPAccess: Bool {
+        !isFixture && access.state == .authorized && scenePhase == .active && model.hasLoadedDocument && !model.needsCloudConfirmation
+    }
 
     @ViewBuilder
     private var content: some View {

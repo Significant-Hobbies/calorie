@@ -38,6 +38,7 @@
 		AD3C9AC8E8E54DAA43140F1E /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 038969CDF1B5BC7ACD39E9BA /* AppModel.swift */; };
 		B3B258069F32F20F9DB3C832 /* CalorieCore.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = DC17149D5C06CBF45F708679 /* CalorieCore.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		D9F7BE62B5707CB3C85967E6 /* LocalInteractionMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36FAD4FF5010F06DAC2749AA /* LocalInteractionMetrics.swift */; };
+		E91378C95EFC73F6EACE2C13 /* CalorieMCPRenewalControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60ECC34791C081D5FC8352EC /* CalorieMCPRenewalControls.swift */; };
 		F7CB72C8736F6065249E7BF9 /* PersonalSyncKit in Frameworks */ = {isa = PBXBuildFile; productRef = 002ECA2451C6B565726001E3 /* PersonalSyncKit */; };
 /* End PBXBuildFile section */
 
@@ -112,6 +113,7 @@
 		3A9F504DB1B48A6CBE3963E6 /* CalorieOnboardingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalorieOnboardingTests.swift; sourceTree = "<group>"; };
 		582EBD53FE4DBDD1F1280E47 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		5B7DFC8284B00F4651697FFE /* CalorieCoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalorieCoreTests.swift; sourceTree = "<group>"; };
+		60ECC34791C081D5FC8352EC /* CalorieMCPRenewalControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalorieMCPRenewalControls.swift; sourceTree = "<group>"; };
 		72D5C2AB785FC4AB4B577760 /* CalorieOnboardingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalorieOnboardingView.swift; sourceTree = "<group>"; };
 		7E37CD42D2D735AEC0AD67FA /* TodayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayView.swift; sourceTree = "<group>"; };
 		82843A6E095B0D695BE975A9 /* QuickLogView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLogView.swift; sourceTree = "<group>"; };
@@ -179,6 +181,7 @@
 				2C54FC283AFE1436851BF5C7 /* CalorieAccount.swift */,
 				06FC3F1464E7826DACD45FA1 /* CalorieApp.swift */,
 				27BD4F19879C9687ADD3BD8F /* CalorieCloudSync.swift */,
+				60ECC34791C081D5FC8352EC /* CalorieMCPRenewalControls.swift */,
 				72D5C2AB785FC4AB4B577760 /* CalorieOnboardingView.swift */,
 				EBB24B8FF2959E506077CF87 /* Design.swift */,
 				FF1E3D43289FA952AA9D5BAD /* Info.plist */,
@@ -482,6 +485,7 @@
 				22F1A4570EF1F5215F84B176 /* CalorieAccount.swift in Sources */,
 				6F65D34632FD28BAE0BAB1C2 /* CalorieApp.swift in Sources */,
 				5F0CA0CACEDE7138ED4F94EF /* CalorieCloudSync.swift in Sources */,
+				E91378C95EFC73F6EACE2C13 /* CalorieMCPRenewalControls.swift in Sources */,
 				8356EFC6244193FC06E9CDE7 /* CalorieOnboardingView.swift in Sources */,
 				613E9FD8E9375AA8861FA275 /* Design.swift in Sources */,
 				D9F7BE62B5707CB3C85967E6 /* LocalInteractionMetrics.swift in Sources */,
@@ -664,7 +668,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = 8F7LXHTJZR;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -766,7 +770,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 15;
+				CURRENT_PROJECT_VERSION = 16;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = 8F7LXHTJZR;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -906,7 +910,7 @@
 			repositoryURL = "https://github.com/Significant-Hobbies/significanthobbies.git";
 			requirement = {
 				kind = revision;
-				revision = ebfc2387acf643bbb63e07c7a8e41fbc586cdca2;
+				revision = 8e215d811b85695326e3c3b1af5c6c4f957992ee;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

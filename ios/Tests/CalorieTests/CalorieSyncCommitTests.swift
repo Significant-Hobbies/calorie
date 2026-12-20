@@ -290,6 +290,39 @@ final class CalorieSyncCommitTests: XCTestCase {
         XCTAssertEqual(resumed.filter { $0.name.hasPrefix("water-") }.count, 2)
     }
 
+    func testMCPRenewalRequiresTheExistingExplicitJournalOwner() async throws {
+        let f = try CommitFixture(verifyCloudOwner: true, useCloudKit: true)
+        defer { f.cleanup() }
+        var previous = CalorieDocument(waterEntries: [WaterEntry(timestamp: .now, millilitres: 250)])
+        previous.cloudAccountID = "old-owner"
+        try await f.store.save(previous)
+        await f.model.load()
+
+        do {
+            try await f.model.validateMCPRenewalAccess()
+            XCTFail("Renewal must not establish a new native iCloud owner")
+        } catch CalorieCloudOwner.AccessError.confirmationRequired {}
+        let ownerURL = f.root.appending(path: "owner")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ownerURL.path))
+
+        await f.model.syncNow(confirmExistingJournal: true)
+        try await f.model.validateMCPRenewalAccess()
+        XCTAssertEqual(try Data(contentsOf: ownerURL), Data("initial-icloud-owner".utf8))
+
+        await f.currentOwner.setID("different-icloud-owner")
+        do {
+            try await f.model.validateMCPRenewalAccess()
+            XCTFail("Renewal must reject a different Apple Account")
+        } catch CalorieCloudOwner.AccessError.differentAccount {}
+        XCTAssertEqual(try Data(contentsOf: ownerURL), Data("initial-icloud-owner".utf8))
+
+        f.model.setCloudAccess(false)
+        do {
+            try await f.model.validateMCPRenewalAccess()
+            XCTFail("A revoked local account must not renew MCP access")
+        } catch CalorieCloudOwner.AccessError.confirmationRequired {}
+    }
+
     func testOpeningLocallyInvalidatesAnOutstandingRestore() async throws {
         let f = try CommitFixture(verifyCloudOwner: true)
         defer { f.cleanup() }
@@ -397,7 +430,7 @@ private final class CommitFixture {
     let bookkeepingURL: URL
     let currentOwner = FakeCloudOwner()
 
-    init(verifyCloudOwner: Bool = false) throws {
+    init(verifyCloudOwner: Bool = false, useCloudKit: Bool = false) throws {
         let store = CalorieStore(fileURL: root.appending(path: "journal.json"))
         self.store = store
         let transport = FakeTransport()
@@ -416,7 +449,7 @@ private final class CommitFixture {
             transports: [syncTransport],
             store: MirrorBookkeepingStore(fileURL: bookkeepingURL)
         )
-        model = AppModel(store: store, mirror: runtime, cloudOwner: owner)
+        model = AppModel(store: store, useCloudKit: useCloudKit, mirror: runtime, cloudOwner: owner)
         model.setCloudAccess(true)
     }
 

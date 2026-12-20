@@ -571,6 +571,21 @@ final class AppModel {
         await syncNow()
     }
 
+    /// MCP authorization must follow the same explicitly bound native iCloud
+    /// owner as the journal. This check never creates a new owner binding.
+    func validateMCPRenewalAccess() async throws {
+        guard useCloudKit, cloudAccessEnabled, hasLoadedDocument, !needsCloudConfirmation,
+              !pausedForCloudOwner, let cloudOwner else {
+            throw CalorieCloudOwner.AccessError.confirmationRequired
+        }
+        let generation = storeGeneration
+        try await cloudOwner.prepare(mayBind: false)
+        guard generation == storeGeneration, cloudAccessEnabled, hasLoadedDocument,
+              !needsCloudConfirmation, !pausedForCloudOwner else {
+            throw CalorieCloudOwner.AccessError.confirmationRequired
+        }
+    }
+
     // MARK: - Mirror records
 
     private static let recordEncoder: JSONEncoder = {
