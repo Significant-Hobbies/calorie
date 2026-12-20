@@ -5,12 +5,10 @@ import SwiftUI
 /// journal. The account and journal's CloudKit owner are verified by AppModel.
 struct CalorieMCPRenewalControls: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.scenePhase) private var scenePhase
     let controller: ICloudDeviceRenewalController
     @State private var enrollmentCode = ""
     @State private var showConnectConfirmation = false
     @State private var showDisconnectConfirmation = false
-    @State private var localNotice: String?
 
     private var isDemo: Bool {
         #if DEBUG
@@ -40,26 +38,14 @@ struct CalorieMCPRenewalControls: View {
                 Text("Ask ChatGPT to connect this device, then paste the enrollment code here.")
                     .font(CalorieType.caption)
                     .foregroundStyle(.secondary)
-                Text("Enrollment code")
-                    .font(CalorieType.caption.weight(.semibold))
-                    .accessibilityHidden(true)
-                SecureField("Enrollment code", text: $enrollmentCode, prompt: Text("Paste code").foregroundStyle(.secondary))
-                    .font(CalorieType.callout)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 48)
-                    .background(CaloriePalette.paper, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(CaloriePalette.surfaceStrong))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .accessibilityIdentifier("calorie.mcp-renewal.code")
-                Button("Connect device") { showConnectConfirmation = true }
-                    .buttonStyle(BotanicalButtonStyle())
-                    .disabled(!canConnect)
-                    .opacity(canConnect ? 1 : 0.5)
-                    .accessibilityIdentifier("calorie.mcp-renewal.connect")
+                enrollmentFields(buttonTitle: "Connect device")
             case .pendingEnrollment:
                 Text("Finish connecting this device to ChatGPT.")
                     .font(CalorieType.callout)
+                Text("If the first attempt is still finishing, retry in a few minutes. You can also paste the original enrollment code to resume.")
+                    .font(CalorieType.caption)
+                    .foregroundStyle(.secondary)
+                enrollmentFields(buttonTitle: "Resume enrollment")
                 Button("Retry connection") { Task { await renew() } }
                     .buttonStyle(BotanicalButtonStyle())
                     .disabled(controller.isBusy)
@@ -68,9 +54,10 @@ struct CalorieMCPRenewalControls: View {
                     .frame(minHeight: 44)
                     .disabled(controller.isBusy)
             case .enrolled:
-                Label("Device connected", systemImage: "checkmark.shield")
+                Label(model.mcpRenewalNotice == nil ? "Device connected" : "Renewal paused",
+                      systemImage: model.mcpRenewalNotice == nil ? "checkmark.shield" : "pause.circle")
                     .font(CalorieType.subheadline.weight(.semibold))
-                    .foregroundStyle(CaloriePalette.moss)
+                    .foregroundStyle(model.mcpRenewalNotice == nil ? CaloriePalette.moss : Color.secondary)
                 if let renewedAt = controller.status.lastRenewedAt {
                     LabeledContent("Last renewed") {
                         Text(renewedAt, style: .relative)
@@ -102,14 +89,17 @@ struct CalorieMCPRenewalControls: View {
             if controller.isBusy {
                 ProgressView().accessibilityLabel("Updating ChatGPT access")
             }
-            if let message = localNotice ?? controller.lastError?.localizedDescription {
+            if let message = model.mcpRenewalNotice ?? controller.lastError?.localizedDescription {
                 Text(message)
                     .font(CalorieType.callout)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("calorie.mcp-renewal.message")
             }
         }
-        .task { if !isDemo { await controller.refreshStatus() } }
+        .onChange(of: controller.status.state) { _, state in
+            if state == .enrolled { enrollmentCode = "" }
+        }
+        .onDisappear { enrollmentCode = "" }
         .confirmationDialog("Allow this device to renew ChatGPT access?", isPresented: $showConnectConfirmation) {
             Button("Allow renewal") { Task { await enroll() } }
             Button("Cancel", role: .cancel) {}
@@ -124,35 +114,53 @@ struct CalorieMCPRenewalControls: View {
         }
     }
 
+    private func enrollmentFields(buttonTitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Enrollment code")
+                .font(CalorieType.caption.weight(.semibold))
+                .accessibilityHidden(true)
+            SecureField("Enrollment code", text: $enrollmentCode, prompt: Text("Paste code").foregroundStyle(.secondary))
+                .font(CalorieType.callout)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 48)
+                .background(CaloriePalette.paper, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(CaloriePalette.surfaceStrong))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .accessibilityIdentifier("calorie.mcp-renewal.code")
+            Button(buttonTitle) { showConnectConfirmation = true }
+                .buttonStyle(BotanicalButtonStyle())
+                .disabled(!canConnect)
+                .opacity(canConnect ? 1 : 0.5)
+                .accessibilityIdentifier("calorie.mcp-renewal.connect")
+        }
+    }
+
     private func enroll() async {
         guard !isDemo else { return }
         let code = normalizedCode
-        enrollmentCode = ""
-        localNotice = nil
         do {
             try await model.validateMCPRenewalAccess()
-            guard scenePhase == .active else { return }
-            await controller.enroll(ticket: code, name: "Calorie for iOS", confirmed: true)
+            if await controller.enroll(ticket: code, name: "Calorie for iOS", confirmed: true) {
+                enrollmentCode = ""
+            }
         } catch {
-            localNotice = "Finish syncing this journal with iCloud before connecting ChatGPT."
+            // AppModel exposes the current journal-access notice.
         }
     }
 
     private func renew() async {
         guard !isDemo else { return }
-        localNotice = nil
         do {
             try await model.validateMCPRenewalAccess()
-            guard scenePhase == .active else { return }
             await controller.renew()
         } catch {
-            localNotice = "The journal's iCloud account is unavailable. Open iCloud sync settings and retry."
+            // AppModel exposes the current journal-access notice.
         }
     }
 
     private func disconnect() async {
         guard !isDemo else { return }
-        localNotice = nil
-        await controller.revoke(confirmed: true)
+        if await controller.revoke(confirmed: true) { model.clearMCPRenewalNotice() }
     }
 }

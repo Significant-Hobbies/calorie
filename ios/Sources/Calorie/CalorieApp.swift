@@ -39,8 +39,11 @@ struct CalorieApp: App {
                     guard !isFixture else { return }
                     await access.refresh()
                 }
-                .onChange(of: scenePhase) { _, phase in
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    model.setMCPRenewalForegroundActive(phase == .active && !isFixture)
                     if phase != .active { mcpRenewal.cancelCurrentOperation() }
+                }
+                .onChange(of: scenePhase) { _, phase in
                     guard phase == .active, !isFixture else { return }
                     Task {
                         await access.refresh()
@@ -56,16 +59,20 @@ struct CalorieApp: App {
                 }
                 .task(id: shouldRenewMCPAccess) {
                     guard shouldRenewMCPAccess else { return }
-                    await mcpRenewal.refreshStatus()
                     while !Task.isCancelled, shouldRenewMCPAccess {
-                        if case .enrolled = mcpRenewal.status.state {
+                        await mcpRenewal.refreshStatus()
+                        if mcpRenewal.isBusy {
+                            do { try await Task.sleep(for: .seconds(1)) }
+                            catch { return }
+                            continue
+                        }
+                        if [.enrolled, .pendingEnrollment].contains(mcpRenewal.status.state) {
                             do {
                                 try await model.validateMCPRenewalAccess()
                                 guard !Task.isCancelled, shouldRenewMCPAccess else { return }
                                 await mcpRenewal.renewIfNeeded(minimumInterval: 15 * 60)
                             } catch {
-                                // A local account change or paused journal must
-                                // stop renewal until native iCloud access returns.
+                                // AppModel reports a safe journal-access notice.
                             }
                         }
                         do { try await Task.sleep(for: .seconds(10 * 60)) }

@@ -328,9 +328,11 @@ final class CalorieUITests: XCTestCase {
         XCTAssertTrue(connect.isEnabled)
         connect.tap()
         XCTAssertTrue(app.buttons.ci("Allow renewal").waitForExistence(timeout: 3))
-        XCTAssertTrue(app.staticTexts.ci("Allow this device to renew ChatGPT access?").exists)
-        app.buttons.ci("Cancel").tap()
+        let cancel = app.buttons.ci("Cancel")
+        XCTAssertTrue(cancel.isHittable)
+        cancel.tap()
         XCTAssertFalse(app.buttons.ci("Allow renewal").exists)
+        XCTAssertTrue(connect.waitForExistence(timeout: 3))
     }
 
     func testFoodsExposeEditAndArchiveActions() {

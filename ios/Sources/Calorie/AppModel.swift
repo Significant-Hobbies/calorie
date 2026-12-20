@@ -28,6 +28,9 @@ final class AppModel {
     private var isOpeningJournal = false
     private(set) var isSyncing = false
     private(set) var forceCalorieOnboarding = false
+    private(set) var mcpRenewalNotice: String?
+    private var mcpRenewalForegroundActive = false
+    private var mcpRenewalForegroundGeneration = UUID()
 
     private let store: CalorieStore
     private var mirror: MirrorRuntime?
@@ -573,16 +576,38 @@ final class AppModel {
 
     /// MCP authorization must follow the same explicitly bound native iCloud
     /// owner as the journal. This check never creates a new owner binding.
+    func setMCPRenewalForegroundActive(_ active: Bool) {
+        guard active != mcpRenewalForegroundActive else { return }
+        mcpRenewalForegroundActive = active
+        mcpRenewalForegroundGeneration = UUID()
+    }
+
+    func clearMCPRenewalNotice() { mcpRenewalNotice = nil }
+
     func validateMCPRenewalAccess() async throws {
-        guard useCloudKit, cloudAccessEnabled, hasLoadedDocument, !needsCloudConfirmation,
-              !pausedForCloudOwner, let cloudOwner else {
-            throw CalorieCloudOwner.AccessError.confirmationRequired
-        }
-        let generation = storeGeneration
-        try await cloudOwner.prepare(mayBind: false)
-        guard generation == storeGeneration, cloudAccessEnabled, hasLoadedDocument,
-              !needsCloudConfirmation, !pausedForCloudOwner else {
-            throw CalorieCloudOwner.AccessError.confirmationRequired
+        guard mcpRenewalForegroundActive else { throw CancellationError() }
+        let foregroundGeneration = mcpRenewalForegroundGeneration
+        do {
+            try Task.checkCancellation()
+            guard useCloudKit, cloudAccessEnabled, hasLoadedDocument, !needsCloudConfirmation,
+                  !pausedForCloudOwner, let cloudOwner else {
+                throw CalorieCloudOwner.AccessError.confirmationRequired
+            }
+            let generation = storeGeneration
+            try await cloudOwner.prepare(mayBind: false)
+            try Task.checkCancellation()
+            guard foregroundGeneration == mcpRenewalForegroundGeneration,
+                  generation == storeGeneration else { throw CancellationError() }
+            guard cloudAccessEnabled, hasLoadedDocument, !needsCloudConfirmation, !pausedForCloudOwner else {
+                throw CalorieCloudOwner.AccessError.confirmationRequired
+            }
+            mcpRenewalNotice = nil
+        } catch {
+            if foregroundGeneration == mcpRenewalForegroundGeneration, !(error is CancellationError) {
+                mcpRenewalNotice = (error as? CalorieCloudOwner.AccessError)?.localizedDescription
+                    ?? "iCloud is temporarily unavailable. ChatGPT access will retry when the journal is available."
+            }
+            throw error
         }
     }
 

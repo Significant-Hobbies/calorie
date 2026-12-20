@@ -257,6 +257,7 @@ final class CalorieSyncCommitTests: XCTestCase {
         previous.cloudAccountID = "old-owner"
         try await f.store.save(previous)
         await f.model.load()
+        f.model.setMCPRenewalForegroundActive(true)
 
         await f.model.syncNow()
         XCTAssertTrue(f.model.needsCloudConfirmation)
@@ -308,6 +309,21 @@ final class CalorieSyncCommitTests: XCTestCase {
         await f.model.syncNow(confirmExistingJournal: true)
         try await f.model.validateMCPRenewalAccess()
         XCTAssertEqual(try Data(contentsOf: ownerURL), Data("initial-icloud-owner".utf8))
+        XCTAssertNil(f.model.mcpRenewalNotice)
+
+        // A background and foreground transition during the asynchronous
+        // owner check invalidates the original enrollment/renewal operation.
+        let model = f.model
+        await f.currentOwner.onLookup {
+            await model.setMCPRenewalForegroundActive(false)
+            await model.setMCPRenewalForegroundActive(true)
+        }
+        do {
+            try await f.model.validateMCPRenewalAccess()
+            XCTFail("Renewal must not start after a foreground transition")
+        } catch is CancellationError {}
+        await f.currentOwner.onLookup(nil)
+        try await f.model.validateMCPRenewalAccess()
 
         await f.currentOwner.setID("different-icloud-owner")
         do {
@@ -315,6 +331,11 @@ final class CalorieSyncCommitTests: XCTestCase {
             XCTFail("Renewal must reject a different Apple Account")
         } catch CalorieCloudOwner.AccessError.differentAccount {}
         XCTAssertEqual(try Data(contentsOf: ownerURL), Data("initial-icloud-owner".utf8))
+        XCTAssertNotNil(f.model.mcpRenewalNotice)
+
+        await f.currentOwner.setID("initial-icloud-owner")
+        try await f.model.validateMCPRenewalAccess()
+        XCTAssertNil(f.model.mcpRenewalNotice)
 
         f.model.setCloudAccess(false)
         do {
@@ -437,7 +458,7 @@ private final class CommitFixture {
         self.transport = transport
         bookkeepingURL = root.appending(path: "sync/mirror.json")
         let owner = verifyCloudOwner ? CalorieCloudOwner(fileURL: root.appending(path: "owner")) { [currentOwner] in
-            await currentOwner.id
+            await currentOwner.lookup()
         } : nil
         let syncTransport: any MirrorTransport
         if let owner {
@@ -460,7 +481,13 @@ private final class CommitFixture {
 
 private actor FakeCloudOwner {
     private(set) var id = "initial-icloud-owner"
+    private var lookupAction: (@Sendable () async -> Void)?
     func setID(_ id: String) { self.id = id }
+    func onLookup(_ action: (@Sendable () async -> Void)?) { lookupAction = action }
+    func lookup() async -> String {
+        await lookupAction?()
+        return id
+    }
 }
 
 private actor FakeTransport: MirrorTransport {
