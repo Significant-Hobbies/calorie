@@ -431,6 +431,7 @@ struct YouView: View {
     var recoveryOnly = false
     @Environment(AppModel.self) private var model
     @Environment(ICloudDeviceRenewalController.self) private var mcpRenewal: ICloudDeviceRenewalController?
+    @Environment(ICloudDeviceExecutionController.self) private var mcpExecution: ICloudDeviceExecutionController?
     @Environment(\.colorScheme) private var colorScheme
     @State private var isProfilePresented = false
     @State private var isImporterPresented = false
@@ -446,7 +447,8 @@ struct YouView: View {
 
     private var showsMCPRenewalDemo: Bool {
         #if DEBUG
-        ProcessInfo.processInfo.arguments.contains("--mcp-renewal-demo")
+        ProcessInfo.processInfo.arguments.contains("--mcp-renewal-demo") ||
+            ProcessInfo.processInfo.arguments.contains("--mcp-execution-demo")
         #else
         false
         #endif
@@ -514,6 +516,11 @@ struct YouView: View {
                 if let mcpRenewal {
                     youSection("ChatGPT access") {
                         CalorieMCPRenewalControls(controller: mcpRenewal)
+                    }
+                }
+                if let mcpExecution {
+                    youSection("ChatGPT device access") {
+                        CalorieMCPExecutionControls(controller: mcpExecution)
                     }
                 }
                 }

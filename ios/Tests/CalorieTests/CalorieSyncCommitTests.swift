@@ -343,6 +343,62 @@ final class CalorieSyncCommitTests: XCTestCase {
         } catch CalorieCloudOwner.AccessError.confirmationRequired {}
     }
 
+    func testMCPExecutionRequiresOwnerAndImportsBeforeWaitingLocalMutation() async throws {
+        let f = try CommitFixture(verifyCloudOwner: true, useCloudKit: true)
+        defer { f.cleanup() }
+        try await f.store.save(CalorieDocument())
+        await f.model.load()
+        f.model.setMCPRenewalForegroundActive(true)
+        XCTAssertFalse(f.model.canPollMCPExecution)
+        await f.model.syncNow(confirmExistingJournal: true)
+        XCTAssertTrue(f.model.canPollMCPExecution)
+
+        let fixture = MCPExecutorFixture()
+        let gate = MCPTestGate()
+        fixture.store.beforeSave = { await gate.suspend() }
+        fixture.store.onCommit = { writes in
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let records = try writes.map { write in
+                MirrorRecord(name: write.key.recordName,
+                             modifiedAt: Date(timeIntervalSince1970: Double(write.modifiedAt) / 1000),
+                             payload: try write.payload.map { try encoder.encode($0) })
+            }
+            await f.transport.push(records)
+        }
+        let unverified = try fixture.job("create_journal_record", args: fixture.createFood)
+        let wrongOwner = try fixture.job("create_journal_record", args: fixture.createFood,
+                                         ownerFingerprint: CalorieCloudOwner.fingerprint(for: "wrong-owner"))
+        for unauthorized in [unverified, wrongOwner] {
+            let result = await f.model.executeMCPJob(unauthorized, executor: fixture.executor)
+            XCTAssertEqual(result.state, .rejected)
+        }
+        XCTAssertTrue(fixture.store.batches.isEmpty)
+        let job = try fixture.job("create_journal_record", args: fixture.createFood,
+                                  ownerFingerprint: CalorieCloudOwner.fingerprint(for: "initial-icloud-owner"))
+        let remote = Task { await f.model.executeMCPJob(job, executor: fixture.executor) }
+        await gate.waitUntilEntered()
+        XCTAssertFalse(f.model.canPollMCPExecution)
+        let localStarted = MCPTestGate()
+        let local = Task {
+            localStarted.signal()
+            await f.model.addWater(150)
+        }
+        await localStarted.waitUntilEntered()
+        XCTAssertTrue(f.model.document.waterEntries.isEmpty, "Local mutation must wait for cloud command import")
+        gate.release()
+        let outcome = await remote.value
+        XCTAssertEqual(outcome.state, .applied)
+        await local.value
+        XCTAssertTrue(f.model.document.foods.contains { $0.id == fixture.foodID })
+        XCTAssertEqual(f.model.document.waterEntries.map(\.millilitres), [150])
+
+        await f.currentOwner.setID("different-icloud-owner")
+        let denied = await f.model.executeMCPJob(job, executor: fixture.executor)
+        XCTAssertEqual(denied.state, .rejected)
+        XCTAssertEqual(fixture.store.batches.count, 1)
+    }
+
     func testOpeningLocallyInvalidatesAnOutstandingRestore() async throws {
         let f = try CommitFixture(verifyCloudOwner: true)
         defer { f.cleanup() }
@@ -475,6 +531,34 @@ private final class CommitFixture {
 
     func cleanup() {
         try? FileManager.default.removeItem(at: root)
+    }
+}
+
+@MainActor
+private final class MCPTestGate {
+    private var entered = false
+    private var observer: CheckedContinuation<Void, Never>?
+    private var suspended: CheckedContinuation<Void, Never>?
+
+    func signal() {
+        entered = true
+        observer?.resume()
+        observer = nil
+    }
+
+    func suspend() async {
+        signal()
+        await withCheckedContinuation { suspended = $0 }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { observer = $0 }
+    }
+
+    func release() {
+        suspended?.resume()
+        suspended = nil
     }
 }
 
