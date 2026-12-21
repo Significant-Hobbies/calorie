@@ -424,10 +424,49 @@ final class CalorieSyncCommitTests: XCTestCase {
         XCTAssertEqual(f.model.document.foodEntries.count, 1)
         XCTAssertFalse(f.model.isSubmittingQuickLog)
         XCTAssertEqual(f.model.document.waterEntries.map(\.millilitres), [150])
+        let entryID = try XCTUnwrap(f.model.document.foodEntries.first?.id)
+        let waterID = try XCTUnwrap(f.model.document.waterEntries.first?.id)
+        let remoteRecords = await f.transport.remoteRecords()
+        for name in ["food-\(fixture.foodID.uuidString.lowercased())", "food-\(localFood.id.uuidString.lowercased())",
+                     "entry-\(entryID.uuidString.lowercased())", "water-\(waterID.uuidString.lowercased())"] {
+            XCTAssertEqual(remoteRecords.filter { $0.name == name && $0.payload != nil }.count, 1)
+        }
 
         await f.currentOwner.setID("different-icloud-owner")
         let denied = await f.model.executeMCPJob(job, executor: fixture.executor)
         XCTAssertEqual(denied.state, .rejected)
+        XCTAssertEqual(fixture.store.batches.count, 1)
+    }
+
+    func testMCPImportRetriesTransientOwnerLookupWithoutLosingCommittedRecord() async throws {
+        let f = try CommitFixture(verifyCloudOwner: true, useCloudKit: true)
+        defer { f.cleanup() }
+        try await f.store.save(CalorieDocument())
+        await f.model.load()
+        f.model.setMCPRenewalForegroundActive(true)
+        await f.model.syncNow(confirmExistingJournal: true)
+        let fixture = MCPExecutorFixture()
+        fixture.store.onCommit = { writes in
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let records = try writes.map { write in
+                MirrorRecord(name: write.key.recordName, modifiedAt: Date(timeIntervalSince1970: Double(write.modifiedAt) / 1000),
+                             payload: try write.payload.map { try encoder.encode($0) })
+            }
+            await f.transport.push(records)
+            // The executor still performs post-save and pre-receipt checks.
+            // Fail the following lookup, the first deferred import check.
+            await f.currentOwner.failOneLookup(after: 2)
+        }
+        let job = try fixture.job("create_journal_record", args: fixture.createFood,
+                                  ownerFingerprint: CalorieCloudOwner.fingerprint(for: "initial-icloud-owner"))
+        let result = await f.model.executeMCPJob(job, executor: fixture.executor)
+        XCTAssertEqual(result.state, .applied)
+        for _ in 0..<200 where !f.model.canPollMCPExecution {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(f.model.canPollMCPExecution)
+        XCTAssertTrue(f.model.document.foods.contains { $0.id == fixture.foodID })
         XCTAssertEqual(fixture.store.batches.count, 1)
     }
 
@@ -573,7 +612,7 @@ private final class CommitFixture {
         self.transport = transport
         bookkeepingURL = root.appending(path: "sync/mirror.json")
         let owner = verifyCloudOwner ? CalorieCloudOwner(fileURL: root.appending(path: "owner")) { [currentOwner] in
-            await currentOwner.lookup()
+            try await currentOwner.lookup()
         } : nil
         let syncTransport: any MirrorTransport
         if let owner {
@@ -625,10 +664,19 @@ private final class MCPTestGate {
 private actor FakeCloudOwner {
     private(set) var id = "initial-icloud-owner"
     private var lookupAction: (@Sendable () async -> Void)?
+    private var lookupsBeforeFailure: Int?
+    func failOneLookup(after lookups: Int) { lookupsBeforeFailure = lookups }
     func setID(_ id: String) { self.id = id }
     func onLookup(_ action: (@Sendable () async -> Void)?) { lookupAction = action }
-    func lookup() async -> String {
+    func lookup() async throws -> String {
         await lookupAction?()
+        if let remaining = lookupsBeforeFailure {
+            if remaining == 0 {
+                lookupsBeforeFailure = nil
+                throw URLError(.notConnectedToInternet)
+            }
+            lookupsBeforeFailure = remaining - 1
+        }
         return id
     }
 }

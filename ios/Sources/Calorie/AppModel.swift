@@ -722,11 +722,26 @@ final class AppModel {
         // native edits. Only additional device claims wait for the pull.
         mcpImportPending = true
         Task {
-            defer { mcpImportPending = false }
+            defer {
+                mcpImportPending = false
+                drainDeferredMCPSync()
+            }
             do {
                 try await validateBoundMCPJournal(foregroundGeneration: foregroundGeneration,
                                                   expectedFingerprint: ownerFingerprint)
-            } catch { return }
+            } catch {
+                guard generation == storeGeneration, foregroundGeneration == mcpRenewalForegroundGeneration else { return }
+                // Retry the exact owner check once for a transient lookup
+                // failure. Persistent failure uses ordinary native sync recovery.
+                do {
+                    try await validateBoundMCPJournal(foregroundGeneration: foregroundGeneration,
+                                                      expectedFingerprint: ownerFingerprint)
+                } catch {
+                    guard generation == storeGeneration, foregroundGeneration == mcpRenewalForegroundGeneration else { return }
+                    await handleSyncFailure(error, generation: generation, withinMCPCommand: true)
+                    return
+                }
+            }
             guard generation == storeGeneration else { return }
             await syncNow()
             if generation == storeGeneration, foregroundGeneration == mcpRenewalForegroundGeneration,
@@ -773,7 +788,12 @@ final class AppModel {
 
     private func finishMCPCommand() {
         mcpCommandInProgress = false
-        if !mcpImportPending, cloudAccessEnabled, mcpRenewalForegroundActive, activeLocalMutations == 0, syncRequestedAfterMutation {
+        drainDeferredMCPSync()
+    }
+
+    private func drainDeferredMCPSync() {
+        if !mcpCommandInProgress, !mcpImportPending, cloudAccessEnabled, mcpRenewalForegroundActive,
+           activeLocalMutations == 0, syncRequestedAfterMutation {
             syncRequestedAfterMutation = false
             Task { await syncNow() }
         }
