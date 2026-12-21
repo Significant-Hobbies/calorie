@@ -7,8 +7,8 @@ import PersonalSyncKit
 /// Its store is injectable for isolated tests; production commits use the native private database.
 @MainActor
 protocol CalorieMCPRecordStore {
-    func read(_ key: CalorieMCPKey, validate: @MainActor () async throws -> Void) async throws -> CalorieMCPRecord?
-    func save(_ writes: [CalorieMCPWrite], validate: @MainActor () async throws -> Void) async throws -> [CalorieMCPRecord]
+    func read(_ key: CalorieMCPKey, validate: @MainActor @Sendable () async throws -> Void) async throws -> CalorieMCPRecord?
+    func save(_ writes: [CalorieMCPWrite], validate: @MainActor @Sendable () async throws -> Void) async throws -> [CalorieMCPRecord]
 }
 
 @MainActor
@@ -18,9 +18,9 @@ struct CalorieMCPExecutor {
     let store: any CalorieMCPRecordStore
     var now: () -> Date = Date.init
 
-    func execute(_ job: ICloudExecutionJob, validate: @MainActor () async throws -> Void) async -> ICloudExecutionOutcome {
+    func execute(_ job: ICloudExecutionJob, validate: @MainActor @Sendable () async throws -> Void) async -> ICloudExecutionOutcome {
         do {
-            func check() async throws {
+            @MainActor @Sendable func check() async throws {
                 try Task.checkCancellation()
                 try await validate()
                 guard Date.now < job.expiresAt else { throw CalorieMCPError.unavailable }
@@ -86,12 +86,12 @@ struct CalorieMCPExecutor {
         if keys.contains("confirm"), args["confirm"] != .bool(true) { throw CalorieMCPError.invalidInput }
     }
 
-    private func requireRecord(_ key: CalorieMCPKey, validate: @MainActor () async throws -> Void) async throws -> CalorieMCPRecord {
+    private func requireRecord(_ key: CalorieMCPKey, validate: @MainActor @Sendable () async throws -> Void) async throws -> CalorieMCPRecord {
         guard let record = try await store.read(key, validate: validate) else { throw CalorieMCPError.notFound }
         return record
     }
 
-    private func requireVersion(_ args: CalorieMCPFields, validate: @MainActor () async throws -> Void) async throws -> CalorieMCPRecord {
+    private func requireVersion(_ args: CalorieMCPFields, validate: @MainActor @Sendable () async throws -> Void) async throws -> CalorieMCPRecord {
         let key = try CalorieMCPRecordSchema.key(args)
         guard let expected = args["expectedVersion"]?.string, !expected.isEmpty, expected.utf16.count <= 256 else {
             throw CalorieMCPError.invalidInput
@@ -106,7 +106,7 @@ struct CalorieMCPExecutor {
         max(Int64(now().timeIntervalSince1970 * 1000), (current?.modifiedAt ?? 0) + 1)
     }
 
-    private func save(_ writes: [CalorieMCPWrite], validate: @MainActor () async throws -> Void) async throws -> CalorieMCPRecord {
+    private func save(_ writes: [CalorieMCPWrite], validate: @MainActor @Sendable () async throws -> Void) async throws -> CalorieMCPRecord {
         let results = try await store.save(writes, validate: validate)
         guard results.count == writes.count, let first = results.first,
               zip(results, writes).allSatisfy({ record, write in record.key == write.key && record.payload == write.payload }) else {
@@ -116,7 +116,7 @@ struct CalorieMCPExecutor {
         return first
     }
 
-    private func create(_ args: CalorieMCPFields, validate: @MainActor () async throws -> Void) async throws -> CalorieMCPRecord {
+    private func create(_ args: CalorieMCPFields, validate: @MainActor @Sendable () async throws -> Void) async throws -> CalorieMCPRecord {
         let key = try CalorieMCPRecordSchema.key(args)
         guard let data = args["data"]?.object else { throw CalorieMCPError.invalidInput }
         let payload = try CalorieMCPRecordSchema.payload(data, key: key)
@@ -127,7 +127,7 @@ struct CalorieMCPExecutor {
         return try await save([.init(key: key, expectedVersion: nil, modifiedAt: modifiedAt(), payload: payload)], validate: validate)
     }
 
-    private func update(_ args: CalorieMCPFields, validate: @MainActor () async throws -> Void) async throws -> CalorieMCPRecord {
+    private func update(_ args: CalorieMCPFields, validate: @MainActor @Sendable () async throws -> Void) async throws -> CalorieMCPRecord {
         let current = try await requireVersion(args, validate: validate)
         guard let data = args["data"]?.object else { throw CalorieMCPError.invalidInput }
         var patch = try CalorieMCPRecordSchema.validate(data, kind: current.key.kind, partial: true)
@@ -142,7 +142,7 @@ struct CalorieMCPExecutor {
     }
 
     private func entryPatch(existing: CalorieMCPFields, patch: CalorieMCPFields,
-                            validate: @MainActor () async throws -> Void) async throws -> CalorieMCPFields {
+                            validate: @MainActor @Sendable () async throws -> Void) async throws -> CalorieMCPFields {
         guard patch["nutrients"] == nil, patch["servings"] != nil || patch["foodID"] != nil else { return patch }
         let validated = try CalorieMCPRecordSchema.validate(existing, kind: .foodEntry, partial: false)
         let servings = try CalorieMCPRecordSchema.positive(patch["servings"] ?? validated["servings"])
@@ -163,14 +163,14 @@ struct CalorieMCPExecutor {
         return result
     }
 
-    private func delete(_ args: CalorieMCPFields, validate: @MainActor () async throws -> Void) async throws -> CalorieMCPRecord {
+    private func delete(_ args: CalorieMCPFields, validate: @MainActor @Sendable () async throws -> Void) async throws -> CalorieMCPRecord {
         let current = try await requireVersion(args, validate: validate)
         if current.payload == nil { return current }
         return try await save([.init(key: current.key, expectedVersion: current.version,
                                      modifiedAt: modifiedAt(current), payload: nil)], validate: validate)
     }
 
-    private func log(_ args: CalorieMCPFields, validate: @MainActor () async throws -> Void) async throws -> CalorieMCPRecord {
+    private func log(_ args: CalorieMCPFields, validate: @MainActor @Sendable () async throws -> Void) async throws -> CalorieMCPRecord {
         let key = CalorieMCPKey(kind: .foodEntry, id: try CalorieMCPRecordSchema.uuid(args["id"]))
         let foodKey = CalorieMCPKey(kind: .food, id: try CalorieMCPRecordSchema.uuid(args["foodId"]))
         let servings = try CalorieMCPRecordSchema.positive(args["servings"])
@@ -231,7 +231,7 @@ struct CalorieMCPCloudStore: CalorieMCPRecordStore {
         return CalorieMCPRecord(key: key, version: version, modifiedAt: Int64(millis.rounded()), payload: payload)
     }
 
-    private func fetch(_ keys: [CalorieMCPKey], validate: @MainActor () async throws -> Void) async throws -> [CalorieMCPKey: CKRecord] {
+    private func fetch(_ keys: [CalorieMCPKey], validate: @MainActor @Sendable () async throws -> Void) async throws -> [CalorieMCPKey: CKRecord] {
         try await validate()
         let result = try await database.records(for: keys.map(recordID))
         try await validate()
@@ -249,11 +249,11 @@ struct CalorieMCPCloudStore: CalorieMCPRecordStore {
         return records
     }
 
-    func read(_ key: CalorieMCPKey, validate: @MainActor () async throws -> Void) async throws -> CalorieMCPRecord? {
+    func read(_ key: CalorieMCPKey, validate: @MainActor @Sendable () async throws -> Void) async throws -> CalorieMCPRecord? {
         try await fetch([key], validate: validate)[key].map { try decode($0, key: key) }
     }
 
-    func save(_ writes: [CalorieMCPWrite], validate: @MainActor () async throws -> Void) async throws -> [CalorieMCPRecord] {
+    func save(_ writes: [CalorieMCPWrite], validate: @MainActor @Sendable () async throws -> Void) async throws -> [CalorieMCPRecord] {
         guard !writes.isEmpty, Set(writes.map(\.key)).count == writes.count else { throw CalorieMCPError.invalidInput }
         try await validate()
         let existingZone = try await database.recordZone(for: zone)

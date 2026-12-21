@@ -670,7 +670,7 @@ final class AppModel {
         defer { finishMCPCommand() }
         let generation = storeGeneration
         let foregroundGeneration = mcpRenewalForegroundGeneration
-        func validate() async throws {
+        @MainActor @Sendable func validate() async throws {
             try await validateMCPExecutionAccess(expectedFingerprint: ownerFingerprint)
             guard generation == storeGeneration, foregroundGeneration == mcpRenewalForegroundGeneration else {
                 throw CancellationError()

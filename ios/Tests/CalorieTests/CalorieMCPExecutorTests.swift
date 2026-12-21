@@ -148,12 +148,12 @@ final class TestCalorieMCPStore: CalorieMCPRecordStore {
     var loseSaveResponse = false
     private var version = 0
 
-    func read(_ key: CalorieMCPKey, validate: @MainActor () async throws -> Void) async throws -> CalorieMCPRecord? {
+    func read(_ key: CalorieMCPKey, validate: @MainActor @Sendable () async throws -> Void) async throws -> CalorieMCPRecord? {
         try await validate()
         return records[key]
     }
 
-    func save(_ writes: [CalorieMCPWrite], validate: @MainActor () async throws -> Void) async throws -> [CalorieMCPRecord] {
+    func save(_ writes: [CalorieMCPWrite], validate: @MainActor @Sendable () async throws -> Void) async throws -> [CalorieMCPRecord] {
         try await beforeSave?()
         try await validate()
         guard writes.allSatisfy({ records[$0.key]?.version == $0.expectedVersion }) else { throw CalorieMCPError.conflict }
