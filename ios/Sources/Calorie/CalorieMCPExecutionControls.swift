@@ -26,7 +26,7 @@ struct CalorieMCPExecutionControls: View {
             case .notEnrolled:
                 Text("Let ChatGPT use this signed-in device to read and make confirmed changes to your private iCloud journal while Calorie is open.")
                     .font(CalorieType.callout).foregroundStyle(.secondary)
-                Text("Ask ChatGPT to connect this device for fallback access, then paste its code.")
+                Text("Ask ChatGPT to enroll this device for native execution, then paste its code.")
                     .font(CalorieType.caption).foregroundStyle(.secondary)
                 enrollmentFields(buttonTitle: "Connect device")
             case .pendingEnrollment:

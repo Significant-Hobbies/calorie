@@ -386,10 +386,28 @@ final class CalorieSyncCommitTests: XCTestCase {
         }
         await localStarted.waitUntilEntered()
         XCTAssertTrue(f.model.document.waterEntries.isEmpty, "Local mutation must wait for cloud command import")
+        XCTAssertTrue(f.model.mcpCommandInProgress)
+        let quickLogFood = Food(name: "Local test food", servingName: "1 serving",
+                                nutrients: Nutrients(calories: 35, protein: 2, carbohydrates: 5, fibre: 1))
+        let quickLogStarted = MCPTestGate()
+        let quickLog = Task {
+            quickLogStarted.signal()
+            return await f.model.submitQuickLog(quickLogFood, servings: 1, meal: .snack, at: f.model.selectedDate)
+        }
+        await quickLogStarted.waitUntilEntered()
+        XCTAssertTrue(f.model.isSubmittingQuickLog)
+        let duplicate = await f.model.submitQuickLog(quickLogFood, servings: 1, meal: .snack, at: f.model.selectedDate)
+        XCTAssertFalse(duplicate, "Repeated taps must not queue the same pending quick log")
+        XCTAssertTrue(f.model.document.foodEntries.isEmpty)
         gate.release()
         let outcome = await remote.value
         XCTAssertEqual(outcome.state, .applied)
         await local.value
+        let logged = await quickLog.value
+        XCTAssertTrue(logged)
+        XCTAssertEqual(f.model.document.foodEntries.count, 1)
+        XCTAssertFalse(f.model.mcpCommandInProgress)
+        XCTAssertFalse(f.model.isSubmittingQuickLog)
         XCTAssertTrue(f.model.document.foods.contains { $0.id == fixture.foodID })
         XCTAssertEqual(f.model.document.waterEntries.map(\.millilitres), [150])
 
@@ -397,6 +415,34 @@ final class CalorieSyncCommitTests: XCTestCase {
         let denied = await f.model.executeMCPJob(job, executor: fixture.executor)
         XCTAssertEqual(denied.state, .rejected)
         XCTAssertEqual(fixture.store.batches.count, 1)
+    }
+
+    func testMCPLeaseExpirationCancelsBeforeNativeCommit() async throws {
+        let f = try CommitFixture(verifyCloudOwner: true, useCloudKit: true)
+        defer { f.cleanup() }
+        try await f.store.save(CalorieDocument())
+        await f.model.load()
+        f.model.setMCPRenewalForegroundActive(true)
+        await f.model.syncNow(confirmExistingJournal: true)
+        XCTAssertTrue(f.model.canPollMCPExecution)
+        let fixture = MCPExecutorFixture()
+        var cancelled = false
+        fixture.store.beforeSave = {
+            do {
+                try await Task.sleep(for: .seconds(20))
+            } catch {
+                cancelled = true
+                throw error
+            }
+        }
+        let job = try fixture.job("create_journal_record", args: fixture.createFood,
+                                  expiresAt: .now.addingTimeInterval(2),
+                                  ownerFingerprint: CalorieCloudOwner.fingerprint(for: "initial-icloud-owner"))
+        let result = await f.model.executeMCPJob(job, executor: fixture.executor)
+        XCTAssertEqual(result.state, .rejected)
+        XCTAssertTrue(cancelled)
+        XCTAssertTrue(fixture.store.batches.isEmpty)
+        XCTAssertFalse(f.model.mcpCommandInProgress)
     }
 
     func testOpeningLocallyInvalidatesAnOutstandingRestore() async throws {

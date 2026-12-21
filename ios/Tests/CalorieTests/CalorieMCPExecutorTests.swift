@@ -1,4 +1,5 @@
 import CalorieCore
+import CloudKit
 import Foundation
 import PersonalSyncKit
 import XCTest
@@ -124,6 +125,18 @@ final class CalorieMCPExecutorTests: XCTestCase {
         XCTAssertEqual(harness.store.batches.count, 1)
         XCTAssertEqual(try CalorieMCPRecordSchema.timestamp(.string("2026-12-21T12:01+05:30")), "2026-12-21T06:31:00Z")
         XCTAssertEqual(try CalorieMCPRecordSchema.timestamp(.string("2026-12-21T06:31:00.999999Z")), "2026-12-21T06:31:00Z")
+    }
+
+    func testAtomicConflictRecognizesFailedSiblingAndPartialFailure() {
+        let conflict = NSError(domain: CKErrorDomain, code: CKError.Code.serverRecordChanged.rawValue)
+        let sibling = NSError(domain: CKErrorDomain, code: CKError.Code.batchRequestFailed.rawValue)
+        let network = NSError(domain: CKErrorDomain, code: CKError.Code.networkFailure.rawValue)
+        let partial = NSError(domain: CKErrorDomain, code: CKError.Code.partialFailure.rawValue,
+                              userInfo: [CKPartialErrorsByItemIDKey: ["food": conflict, "entry": sibling]])
+        XCTAssertEqual(CalorieMCPCloudStore.atomicFailure([sibling, conflict]), .conflict)
+        XCTAssertEqual(CalorieMCPCloudStore.atomicFailure([partial]), .conflict)
+        XCTAssertEqual(CalorieMCPCloudStore.atomicFailure([conflict, network]), .indeterminate)
+        XCTAssertEqual(CalorieMCPCloudStore.atomicFailure([sibling]), .indeterminate)
     }
 
     func testUnconfirmedAtomicResponseDoesNotInventAReceiptOrReplay() async throws {

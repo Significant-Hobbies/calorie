@@ -32,6 +32,15 @@ struct RootView: View {
             }
         }
         .botanicalBackground()
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if model.mcpCommandInProgress {
+                ProgressView("ChatGPT is updating your journal…")
+                    .font(CalorieType.caption)
+                    .frame(maxWidth: .infinity)
+                    .padding(8)
+                    .background(.regularMaterial)
+            }
+        }
         .sheet(isPresented: $model.isQuickLogPresented) {
             QuickLogView()
         }

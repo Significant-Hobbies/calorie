@@ -283,18 +283,45 @@ struct CalorieMCPCloudStore: CalorieMCPRecordStore {
         do {
             let result = try await database.modifyRecords(saving: saving, deleting: [],
                                                           savePolicy: .ifServerRecordUnchanged, atomically: true)
+            guard Set(result.saveResults.keys) == Set(writes.map { recordID($0.key) }) else {
+                throw CalorieMCPError.indeterminate
+            }
+            let failures = result.saveResults.values.compactMap { value -> Error? in
+                if case let .failure(error) = value { return error }
+                return nil
+            }
+            if !failures.isEmpty {
+                guard failures.count == writes.count else { throw CalorieMCPError.indeterminate }
+                throw Self.atomicFailure(failures)
+            }
             let records = try writes.map { write in
                 guard let saved = result.saveResults[recordID(write.key)] else { throw CalorieMCPError.indeterminate }
                 return try decode(saved.get(), key: write.key)
             }
             try await validate()
             return records
-        } catch let error as CKError where error.code == .serverRecordChanged {
+        } catch CalorieMCPError.conflict {
             throw CalorieMCPError.conflict
         } catch {
             // A transport error/cancellation after submission might have committed.
-            // SDK receipts reserve the request before execution; never replay blindly.
-            throw CalorieMCPError.indeterminate
+            // Only a definitive atomic version rejection authorizes a conflict response.
+            throw Self.atomicFailure([error])
         }
+    }
+
+    static func atomicFailure(_ errors: [Error]) -> CalorieMCPError {
+        let failures = errors.flatMap { error -> [Error] in
+            if let cloudError = error as? CKError, cloudError.code == .partialFailure,
+               let partial = cloudError.partialErrorsByItemID {
+                return Array(partial.values)
+            }
+            return [error]
+        }
+        let codes = failures.compactMap { ($0 as? CKError)?.code }
+        guard codes.count == failures.count, codes.contains(.serverRecordChanged),
+              codes.allSatisfy({ $0 == .serverRecordChanged || $0 == .batchRequestFailed }) else {
+            return .indeterminate
+        }
+        return .conflict
     }
 }

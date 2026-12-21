@@ -345,6 +345,10 @@ final class CalorieUITests: XCTestCase {
         for _ in 0..<6 where !connect.isHittable { app.swipeUp() }
         XCTAssertTrue(code.isHittable)
         XCTAssertFalse(connect.isEnabled)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "ChatGPT device access settings"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
         code.tap()
         code.typeText(String(repeating: "a", count: 64))
         for _ in 0..<3 where !connect.isHittable { app.swipeUp() }

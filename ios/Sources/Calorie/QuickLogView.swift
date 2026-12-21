@@ -121,6 +121,10 @@ struct QuickLogView: View {
                     showsExplanation: true
                 )
                 LocalSaveErrorView()
+                if model.mcpCommandInProgress || model.isSubmittingQuickLog {
+                    ProgressView(model.mcpCommandInProgress ? "ChatGPT is updating your journal…" : "Saving entry…")
+                        .font(CalorieType.caption)
+                }
                 Button("Add to \(meal.rawValue.lowercased())") {
                     let time = Calendar.current.date(
                         bySettingHour: Calendar.current.component(.hour, from: .now),
@@ -128,9 +132,10 @@ struct QuickLogView: View {
                         second: 0,
                         of: model.selectedDate
                     ) ?? model.selectedDate
-                    Task { await model.log(food, servings: servings, meal: meal, at: time) }
+                    Task { await model.submitQuickLog(food, servings: servings, meal: meal, at: time) }
                 }
                 .buttonStyle(BotanicalButtonStyle())
+                .disabled(model.mcpCommandInProgress || model.isSubmittingQuickLog)
             }
             .padding(20)
         }

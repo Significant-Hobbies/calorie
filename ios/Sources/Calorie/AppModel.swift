@@ -31,7 +31,8 @@ final class AppModel {
     private(set) var mcpRenewalNotice: String?
     private(set) var mcpRenewalForegroundActive = false
     private var mcpRenewalForegroundGeneration = UUID()
-    private var mcpCommandInProgress = false
+    private(set) var mcpCommandInProgress = false
+    private(set) var isSubmittingQuickLog = false
     private var localCommandExclusions = 0
     private var localCommandWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var mcpExecutionNotice: String?
@@ -244,6 +245,14 @@ final class AppModel {
             message = nil
         }
         return succeeded
+    }
+
+    @discardableResult
+    func submitQuickLog(_ food: Food, servings: Double, meal: Meal, at date: Date) async -> Bool {
+        guard !isSubmittingQuickLog else { return false }
+        isSubmittingQuickLog = true
+        defer { isSubmittingQuickLog = false }
+        return await log(food, servings: servings, meal: meal, at: date)
     }
 
     @discardableResult
@@ -668,10 +677,30 @@ final class AppModel {
         }
         mcpCommandInProgress = true
         defer { finishMCPCommand() }
+        let command = Task { await executeBoundMCPJob(job, executor: executor, ownerFingerprint: ownerFingerprint) }
+        let deadline = Task {
+            do {
+                try await Task.sleep(for: .seconds(max(0, job.expiresAt.timeIntervalSinceNow)))
+                command.cancel()
+            } catch { /* The command finished before its lease expired. */ }
+        }
+        defer { deadline.cancel() }
+        // Keep the exclusion until the cancelled operation actually returns.
+        // A submitted CloudKit change could still have committed.
+        return await withTaskCancellationHandler {
+            await command.value
+        } onCancel: {
+            command.cancel()
+        }
+    }
+
+    private func executeBoundMCPJob(_ job: ICloudExecutionJob, executor: CalorieMCPExecutor,
+                                    ownerFingerprint: String) async -> ICloudExecutionOutcome {
         let generation = storeGeneration
         let foregroundGeneration = mcpRenewalForegroundGeneration
         @MainActor @Sendable func validate() async throws {
             try await validateMCPExecutionAccess(expectedFingerprint: ownerFingerprint)
+            guard Date.now < job.expiresAt else { throw CalorieMCPError.unavailable }
             guard generation == storeGeneration, foregroundGeneration == mcpRenewalForegroundGeneration else {
                 throw CancellationError()
             }
