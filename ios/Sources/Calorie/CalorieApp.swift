@@ -11,6 +11,7 @@ struct CalorieApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var access = CalorieAccountAccess()
     @State private var mcpRenewal = ICloudDeviceRenewalController(product: .calorie)
+    @State private var mcpExecution = ICloudDeviceExecutionController(product: .calorie)
     #if DEBUG
     private let fixture: PersistentJournalFixture?
     @State private var model: AppModel
@@ -34,6 +35,7 @@ struct CalorieApp: App {
                 .smTheme(CaloriePalette.theme(for: model.preferredColorScheme ?? colorScheme))
                 .environment(model)
                 .environment(isFixture && !showsMCPRenewalDemo ? nil : mcpRenewal)
+                .environment(isFixture && !showsMCPExecutionDemo ? nil : mcpExecution)
                 .preferredColorScheme(isAuthorized ? model.preferredColorScheme : nil)
                 .task {
                     guard !isFixture else { return }
@@ -41,7 +43,10 @@ struct CalorieApp: App {
                 }
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     model.setMCPRenewalForegroundActive(phase == .active && !isFixture)
-                    if phase != .active { mcpRenewal.cancelCurrentOperation() }
+                    if phase != .active {
+                        mcpRenewal.cancelCurrentOperation()
+                        mcpExecution.cancelCurrentOperation()
+                    }
                 }
                 .onChange(of: scenePhase) { _, phase in
                     guard phase == .active, !isFixture else { return }
@@ -51,11 +56,17 @@ struct CalorieApp: App {
                     }
                 }
                 .onChange(of: access.state) { _, state in
-                    if state != .authorized { mcpRenewal.cancelCurrentOperation() }
+                    if state != .authorized {
+                        mcpRenewal.cancelCurrentOperation()
+                        mcpExecution.cancelCurrentOperation()
+                    }
                     model.setCloudAccess(state == .authorized)
                 }
                 .onChange(of: shouldRenewMCPAccess) { _, enabled in
-                    if !enabled { mcpRenewal.cancelCurrentOperation() }
+                    if !enabled {
+                        mcpRenewal.cancelCurrentOperation()
+                        mcpExecution.cancelCurrentOperation()
+                    }
                 }
                 .task(id: shouldRenewMCPAccess) {
                     guard shouldRenewMCPAccess else { return }
@@ -84,15 +95,34 @@ struct CalorieApp: App {
                         catch { return }
                     }
                 }
+                .task(id: shouldRenewMCPAccess) {
+                    guard shouldRenewMCPAccess else { return }
+                    await mcpExecution.refreshStatus()
+                    while !Task.isCancelled, shouldRenewMCPAccess {
+                        if !mcpExecution.isBusy, model.canPollMCPExecution,
+                           [.enrolled, .pendingEnrollment].contains(mcpExecution.status.state) {
+                            if model.mcpExecutionNotice != nil { try? await model.validateMCPExecutionAccess() }
+                            if model.canPollMCPExecution, model.mcpExecutionNotice == nil {
+                                await mcpExecution.poll(capabilities: CalorieMCPExecutor.capabilities) { [model] job in
+                                    await model.executeMCPJob(job, executor: CalorieMCPExecutor(store: CalorieMCPCloudStore()))
+                                }
+                            }
+                        }
+                        do { try await Task.sleep(for: .seconds(5)) }
+                        catch { return }
+                    }
+                }
                 .onReceive(NotificationCenter.default.publisher(for: ASAuthorizationAppleIDProvider.credentialRevokedNotification)) { _ in
                     guard !isFixture else { return }
                     mcpRenewal.cancelCurrentOperation()
+                    mcpExecution.cancelCurrentOperation()
                     model.setCloudAccess(false)
                     access.revoke()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
                     guard access.state == .authorized, !isFixture else { return }
                     mcpRenewal.cancelCurrentOperation()
+                    mcpExecution.cancelCurrentOperation()
                     model.invalidateSyncPasses()
                     Task { await model.refreshFromCloud() }
                 }
@@ -112,6 +142,14 @@ struct CalorieApp: App {
     private var showsMCPRenewalDemo: Bool {
         #if DEBUG
         isDemo && ProcessInfo.processInfo.arguments.contains("--mcp-renewal-demo")
+        #else
+        false
+        #endif
+    }
+
+    private var showsMCPExecutionDemo: Bool {
+        #if DEBUG
+        isDemo && ProcessInfo.processInfo.arguments.contains("--mcp-execution-demo")
         #else
         false
         #endif

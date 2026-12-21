@@ -253,6 +253,7 @@ struct TodayView: View {
             Button("+ 250 ml") { Task { await model.addWater(250) } }
                 .textCase(.lowercase).accessibilityLabel("+ 250 ml")
                 .font(CalorieType.subheadline.weight(.bold)).frame(minHeight: 44)
+                .disabled(model.mcpCommandInProgress)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .botanicalCard(padding: 15, color: CaloriePalette.sky)
@@ -452,6 +453,7 @@ private struct EntryEditorView: View {
                         }
                     }
                     .textCase(.lowercase).accessibilityLabel("Save")
+                    .disabled(model.mcpCommandInProgress || model.isSaving)
                 }
             }
         }
@@ -530,7 +532,7 @@ private struct DailyContextEditorView: View {
                         }
                     }
                     .textCase(.lowercase).accessibilityLabel("Save")
-                    .disabled(!weight.isEmpty && Double(weight) == nil)
+                    .disabled(model.mcpCommandInProgress || model.isSaving || (!weight.isEmpty && Double(weight) == nil))
                 }
             }
         }

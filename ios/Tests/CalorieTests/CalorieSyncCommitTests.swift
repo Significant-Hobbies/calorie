@@ -343,6 +343,161 @@ final class CalorieSyncCommitTests: XCTestCase {
         } catch CalorieCloudOwner.AccessError.confirmationRequired {}
     }
 
+    func testMCPExecutionRequiresOwnerAndPreservesLocalEditsDuringImport() async throws {
+        let f = try CommitFixture(verifyCloudOwner: true, useCloudKit: true)
+        defer { f.cleanup() }
+        try await f.store.save(CalorieDocument())
+        await f.model.load()
+        f.model.setMCPRenewalForegroundActive(true)
+        XCTAssertFalse(f.model.canPollMCPExecution)
+        await f.model.syncNow(confirmExistingJournal: true)
+        XCTAssertTrue(f.model.canPollMCPExecution)
+
+        let fixture = MCPExecutorFixture()
+        let gate = MCPTestGate()
+        let importGate = MCPTestGate()
+        fixture.store.beforeSave = { await gate.suspend() }
+        fixture.store.onCommit = { writes in
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let records = try writes.map { write in
+                MirrorRecord(name: write.key.recordName,
+                             modifiedAt: Date(timeIntervalSince1970: Double(write.modifiedAt) / 1000),
+                             payload: try write.payload.map { try encoder.encode($0) })
+            }
+            await f.transport.push(records)
+            await f.transport.onPull { await importGate.suspend() }
+        }
+        let unverified = try fixture.job("create_journal_record", args: fixture.createFood)
+        let wrongOwner = try fixture.job("create_journal_record", args: fixture.createFood,
+                                         ownerFingerprint: CalorieCloudOwner.fingerprint(for: "wrong-owner"))
+        for unauthorized in [unverified, wrongOwner] {
+            let result = await f.model.executeMCPJob(unauthorized, executor: fixture.executor)
+            XCTAssertEqual(result.state, .rejected)
+        }
+        XCTAssertTrue(fixture.store.batches.isEmpty)
+        let job = try fixture.job("create_journal_record", args: fixture.createFood,
+                                  expiresAt: .now.addingTimeInterval(2),
+                                  ownerFingerprint: CalorieCloudOwner.fingerprint(for: "initial-icloud-owner"))
+        let remote = Task { await f.model.executeMCPJob(job, executor: fixture.executor) }
+        await gate.waitUntilEntered()
+        XCTAssertFalse(f.model.canPollMCPExecution)
+        XCTAssertTrue(f.model.mcpCommandInProgress)
+        let localFood = Food(name: "Local test food", servingName: "1 serving",
+                             nutrients: Nutrients(calories: 35, protein: 2, carbohydrates: 5, fibre: 1))
+        for _ in 0..<2 {
+            let foodSaved = await f.model.saveFood(localFood)
+            let logged = await f.model.submitQuickLog(localFood, servings: 1, meal: .snack, at: f.model.selectedDate)
+            XCTAssertFalse(foodSaved, "Busy saves must be rejected immediately instead of queued")
+            XCTAssertFalse(logged, "Repeated quick-log taps must not queue entries")
+        }
+        await f.model.addWater(150)
+        XCTAssertTrue(f.model.document.waterEntries.isEmpty)
+        XCTAssertTrue(f.model.document.foodEntries.isEmpty)
+        XCTAssertTrue(f.model.document.foods.isEmpty)
+        gate.release()
+        // The actual cloud receipt may finish before the native pull.
+        let outcome = await remote.value
+        XCTAssertEqual(outcome.state, .applied)
+        await importGate.waitUntilEntered()
+        XCTAssertFalse(f.model.mcpCommandInProgress, "Native edits must remain usable during a stalled import")
+        XCTAssertFalse(f.model.canPollMCPExecution, "Another remote claim must wait for native consistency")
+        let second = await f.model.executeMCPJob(job, executor: fixture.executor)
+        XCTAssertEqual(second.state, .rejected)
+        let foodSaved = await f.model.saveFood(localFood)
+        let logged = await f.model.submitQuickLog(localFood, servings: 1, meal: .snack, at: f.model.selectedDate)
+        await f.model.addWater(150)
+        XCTAssertTrue(foodSaved)
+        XCTAssertTrue(logged)
+        XCTAssertEqual(f.model.document.foods.filter { $0.id == localFood.id }.count, 1)
+        XCTAssertEqual(f.model.document.foodEntries.count, 1)
+
+        try await Task.sleep(for: .seconds(max(0, job.expiresAt.timeIntervalSinceNow) + 0.1))
+        await f.transport.onPull {}
+        importGate.release()
+        for _ in 0..<200 where !f.model.canPollMCPExecution {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(f.model.canPollMCPExecution, "Normal import must outlive the claim deadline and converge after local edits")
+        XCTAssertTrue(f.model.document.foods.contains { $0.id == fixture.foodID })
+        XCTAssertEqual(f.model.document.foods.filter { $0.id == localFood.id }.count, 1)
+        XCTAssertEqual(f.model.document.foodEntries.count, 1)
+        XCTAssertFalse(f.model.isSubmittingQuickLog)
+        XCTAssertEqual(f.model.document.waterEntries.map(\.millilitres), [150])
+        let entryID = try XCTUnwrap(f.model.document.foodEntries.first?.id)
+        let waterID = try XCTUnwrap(f.model.document.waterEntries.first?.id)
+        let remoteRecords = await f.transport.remoteRecords()
+        for name in ["food-\(fixture.foodID.uuidString.lowercased())", "food-\(localFood.id.uuidString.lowercased())",
+                     "entry-\(entryID.uuidString.lowercased())", "water-\(waterID.uuidString.lowercased())"] {
+            XCTAssertEqual(remoteRecords.filter { $0.name == name && $0.payload != nil }.count, 1)
+        }
+
+        await f.currentOwner.setID("different-icloud-owner")
+        let denied = await f.model.executeMCPJob(job, executor: fixture.executor)
+        XCTAssertEqual(denied.state, .rejected)
+        XCTAssertEqual(fixture.store.batches.count, 1)
+    }
+
+    func testMCPImportRetriesTransientOwnerLookupWithoutLosingCommittedRecord() async throws {
+        let f = try CommitFixture(verifyCloudOwner: true, useCloudKit: true)
+        defer { f.cleanup() }
+        try await f.store.save(CalorieDocument())
+        await f.model.load()
+        f.model.setMCPRenewalForegroundActive(true)
+        await f.model.syncNow(confirmExistingJournal: true)
+        let fixture = MCPExecutorFixture()
+        fixture.store.onCommit = { writes in
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let records = try writes.map { write in
+                MirrorRecord(name: write.key.recordName, modifiedAt: Date(timeIntervalSince1970: Double(write.modifiedAt) / 1000),
+                             payload: try write.payload.map { try encoder.encode($0) })
+            }
+            await f.transport.push(records)
+            // The executor still performs post-save and pre-receipt checks.
+            // Fail the following lookup, the first deferred import check.
+            await f.currentOwner.failOneLookup(after: 2)
+        }
+        let job = try fixture.job("create_journal_record", args: fixture.createFood,
+                                  ownerFingerprint: CalorieCloudOwner.fingerprint(for: "initial-icloud-owner"))
+        let result = await f.model.executeMCPJob(job, executor: fixture.executor)
+        XCTAssertEqual(result.state, .applied)
+        for _ in 0..<200 where !f.model.canPollMCPExecution {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(f.model.canPollMCPExecution)
+        XCTAssertTrue(f.model.document.foods.contains { $0.id == fixture.foodID })
+        XCTAssertEqual(fixture.store.batches.count, 1)
+    }
+
+    func testMCPLeaseExpirationCancelsBeforeNativeCommit() async throws {
+        let f = try CommitFixture(verifyCloudOwner: true, useCloudKit: true)
+        defer { f.cleanup() }
+        try await f.store.save(CalorieDocument())
+        await f.model.load()
+        f.model.setMCPRenewalForegroundActive(true)
+        await f.model.syncNow(confirmExistingJournal: true)
+        XCTAssertTrue(f.model.canPollMCPExecution)
+        let fixture = MCPExecutorFixture()
+        var cancelled = false
+        fixture.store.beforeSave = {
+            do {
+                try await Task.sleep(for: .seconds(20))
+            } catch {
+                cancelled = true
+                throw error
+            }
+        }
+        let job = try fixture.job("create_journal_record", args: fixture.createFood,
+                                  expiresAt: .now.addingTimeInterval(2),
+                                  ownerFingerprint: CalorieCloudOwner.fingerprint(for: "initial-icloud-owner"))
+        let result = await f.model.executeMCPJob(job, executor: fixture.executor)
+        XCTAssertEqual(result.state, .rejected)
+        XCTAssertTrue(cancelled)
+        XCTAssertTrue(fixture.store.batches.isEmpty)
+        XCTAssertFalse(f.model.mcpCommandInProgress)
+    }
+
     func testOpeningLocallyInvalidatesAnOutstandingRestore() async throws {
         let f = try CommitFixture(verifyCloudOwner: true)
         defer { f.cleanup() }
@@ -457,7 +612,7 @@ private final class CommitFixture {
         self.transport = transport
         bookkeepingURL = root.appending(path: "sync/mirror.json")
         let owner = verifyCloudOwner ? CalorieCloudOwner(fileURL: root.appending(path: "owner")) { [currentOwner] in
-            await currentOwner.lookup()
+            try await currentOwner.lookup()
         } : nil
         let syncTransport: any MirrorTransport
         if let owner {
@@ -478,13 +633,50 @@ private final class CommitFixture {
     }
 }
 
+@MainActor
+private final class MCPTestGate {
+    private var entered = false
+    private var observer: CheckedContinuation<Void, Never>?
+    private var suspended: CheckedContinuation<Void, Never>?
+
+    func signal() {
+        entered = true
+        observer?.resume()
+        observer = nil
+    }
+
+    func suspend() async {
+        signal()
+        await withCheckedContinuation { suspended = $0 }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { observer = $0 }
+    }
+
+    func release() {
+        suspended?.resume()
+        suspended = nil
+    }
+}
+
 private actor FakeCloudOwner {
     private(set) var id = "initial-icloud-owner"
     private var lookupAction: (@Sendable () async -> Void)?
+    private var lookupsBeforeFailure: Int?
+    func failOneLookup(after lookups: Int) { lookupsBeforeFailure = lookups }
     func setID(_ id: String) { self.id = id }
     func onLookup(_ action: (@Sendable () async -> Void)?) { lookupAction = action }
-    func lookup() async -> String {
+    func lookup() async throws -> String {
         await lookupAction?()
+        if let remaining = lookupsBeforeFailure {
+            if remaining == 0 {
+                lookupsBeforeFailure = nil
+                throw URLError(.notConnectedToInternet)
+            }
+            lookupsBeforeFailure = remaining - 1
+        }
         return id
     }
 }

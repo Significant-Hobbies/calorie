@@ -334,10 +334,12 @@ private struct CustomFoodView: View {
     @State private var carbs = ""
     @State private var fat = ""
     @State private var fibre = ""
+    @State private var foodID: UUID
     private let existingFood: Food?
 
     init(food: Food? = nil) {
         existingFood = food
+        _foodID = State(initialValue: food?.id ?? UUID())
         _name = State(initialValue: food?.name ?? "")
         _serving = State(initialValue: food?.servingName ?? "1 serving")
         _calories = State(initialValue: food?.nutrients.calories.formatted() ?? "")
@@ -376,7 +378,7 @@ private struct CustomFoodView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         let food = Food(
-                            id: existingFood?.id ?? UUID(),
+                            id: foodID,
                             name: name,
                             servingName: serving,
                             servingGrams: existingFood?.servingGrams,
@@ -394,7 +396,7 @@ private struct CustomFoodView: View {
                         Task { if await model.saveFood(food) { dismiss() } }
                     }
                     .textCase(.lowercase).accessibilityLabel("Save")
-                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || Double(calories) == nil)
+                    .disabled(model.mcpCommandInProgress || model.isSaving || name.trimmingCharacters(in: .whitespaces).isEmpty || Double(calories) == nil)
                 }
             }
         }
@@ -431,6 +433,7 @@ struct YouView: View {
     var recoveryOnly = false
     @Environment(AppModel.self) private var model
     @Environment(ICloudDeviceRenewalController.self) private var mcpRenewal: ICloudDeviceRenewalController?
+    @Environment(ICloudDeviceExecutionController.self) private var mcpExecution: ICloudDeviceExecutionController?
     @Environment(\.colorScheme) private var colorScheme
     @State private var isProfilePresented = false
     @State private var isImporterPresented = false
@@ -446,7 +449,8 @@ struct YouView: View {
 
     private var showsMCPRenewalDemo: Bool {
         #if DEBUG
-        ProcessInfo.processInfo.arguments.contains("--mcp-renewal-demo")
+        ProcessInfo.processInfo.arguments.contains("--mcp-renewal-demo") ||
+            ProcessInfo.processInfo.arguments.contains("--mcp-execution-demo")
         #else
         false
         #endif
@@ -514,6 +518,11 @@ struct YouView: View {
                 if let mcpRenewal {
                     youSection("ChatGPT access") {
                         CalorieMCPRenewalControls(controller: mcpRenewal)
+                    }
+                }
+                if let mcpExecution {
+                    youSection("ChatGPT device access") {
+                        CalorieMCPExecutionControls(controller: mcpExecution)
                     }
                 }
                 }
@@ -628,6 +637,7 @@ private struct RoutineManagerView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var period: RoutinePeriod = .morning
+    @State private var isAddingRoutine = false
 
     var body: some View {
         NavigationStack {
@@ -639,17 +649,19 @@ private struct RoutineManagerView: View {
                         ForEach(RoutinePeriod.allCases, id: \.self) { Text($0.rawValue.lowercased()).accessibilityLabel($0.rawValue).tag($0) }
                     }
                     Button("Add routine") {
+                        guard !isAddingRoutine else { return }
+                        isAddingRoutine = true
                         let routine = MedicationRoutine(
                             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                             period: period
                         )
                         Task {
-                            await model.saveRoutine(routine)
-                            name = ""
+                            defer { isAddingRoutine = false }
+                            if await model.saveRoutine(routine) { name = "" }
                         }
                     }
                     .textCase(.lowercase).accessibilityLabel("Add routine")
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(model.mcpCommandInProgress || isAddingRoutine || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 Section {
                     ForEach(model.document.routines) { routine in
@@ -740,6 +752,7 @@ private struct ProfileEditorView: View {
                         Task { if await model.updateProfile(profile) { dismiss() } }
                     }
                     .textCase(.lowercase).accessibilityLabel("Save")
+                    .disabled(model.mcpCommandInProgress || model.isSaving)
                 }
             }
         }

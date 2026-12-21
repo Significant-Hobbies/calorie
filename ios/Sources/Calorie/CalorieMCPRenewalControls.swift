@@ -18,16 +18,6 @@ struct CalorieMCPRenewalControls: View {
         #endif
     }
 
-    private var normalizedCode: String {
-        enrollmentCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-
-    private var canConnect: Bool {
-        normalizedCode.utf8.count == 64 && normalizedCode.utf8.allSatisfy { byte in
-            (48...57).contains(byte) || (97...102).contains(byte)
-        } && !controller.isBusy
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             switch controller.status.state {
@@ -116,38 +106,17 @@ struct CalorieMCPRenewalControls: View {
     }
 
     private func enrollmentFields(buttonTitle: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Enrollment code")
-                .font(CalorieType.caption.weight(.semibold))
-                .accessibilityHidden(true)
-            SecureField("Enrollment code", text: $enrollmentCode, prompt: Text("Paste code").foregroundStyle(.secondary))
-                .font(CalorieType.callout)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 48)
-                .background(CaloriePalette.paper, in: RoundedRectangle(cornerRadius: 12))
-                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(CaloriePalette.surfaceStrong))
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .accessibilityIdentifier("calorie.mcp-renewal.code")
-            Button(buttonTitle) { showConnectConfirmation = true }
-                .buttonStyle(BotanicalButtonStyle())
-                .disabled(!canConnect)
-                .opacity(canConnect ? 1 : 0.5)
-                .accessibilityIdentifier("calorie.mcp-renewal.connect")
-        }
+        CalorieMCPEnrollmentFields(code: $enrollmentCode, buttonTitle: buttonTitle, identifier: "calorie.mcp-renewal",
+                                  isBusy: controller.isBusy) { showConnectConfirmation = true }
     }
 
     private func enroll() async {
-        guard !isDemo else { return }
-        let code = normalizedCode
-        do {
+        let connected = await CalorieMCPEnrollmentFields.enroll(code: enrollmentCode, isDemo: isDemo) {
             try await model.validateMCPRenewalAccess()
-            if await controller.enroll(ticket: code, name: "Calorie for iOS", confirmed: true) {
-                enrollmentCode = ""
-            }
-        } catch {
-            // AppModel exposes the current journal-access notice.
+        } connect: { code in
+            await controller.enroll(ticket: code, name: "Calorie for iOS", confirmed: true)
         }
+        if connected { enrollmentCode = "" }
     }
 
     private func renew() async {
