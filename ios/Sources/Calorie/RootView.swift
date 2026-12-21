@@ -92,6 +92,10 @@ struct LocalSaveErrorView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
+        if model.mcpCommandInProgress {
+            ProgressView("ChatGPT is updating your journal…")
+                .font(CalorieType.caption)
+        }
         if let error = model.saveError {
             Text("Could not save. Your input is still here. \(error)")
                 .font(CalorieType.callout)

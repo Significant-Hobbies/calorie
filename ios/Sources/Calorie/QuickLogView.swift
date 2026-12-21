@@ -121,9 +121,8 @@ struct QuickLogView: View {
                     showsExplanation: true
                 )
                 LocalSaveErrorView()
-                if model.mcpCommandInProgress || model.isSubmittingQuickLog {
-                    ProgressView(model.mcpCommandInProgress ? "ChatGPT is updating your journal…" : "Saving entry…")
-                        .font(CalorieType.caption)
+                if model.isSubmittingQuickLog {
+                    ProgressView("Saving entry…").font(CalorieType.caption)
                 }
                 Button("Add to \(meal.rawValue.lowercased())") {
                     let time = Calendar.current.date(

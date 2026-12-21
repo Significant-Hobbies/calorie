@@ -1,4 +1,5 @@
 import CalorieCore
+import CloudKit
 import Foundation
 import Observation
 import PersonalSyncKit
@@ -34,7 +35,6 @@ final class AppModel {
     private(set) var mcpCommandInProgress = false
     private(set) var isSubmittingQuickLog = false
     private var localCommandExclusions = 0
-    private var localCommandWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var mcpExecutionNotice: String?
 
     private let store: CalorieStore
@@ -148,7 +148,7 @@ final class AppModel {
     }
 
     func load(restoringCloud: Bool = false) async {
-        await beginLocalCommandExclusion()
+        guard beginLocalCommandExclusion() else { return }
         defer { endLocalCommandExclusion() }
         defer { isLoading = false }
         do {
@@ -421,7 +421,7 @@ final class AppModel {
     }
 
     func confirmImport() async {
-        await beginLocalCommandExclusion()
+        guard beginLocalCommandExclusion() else { return }
         defer { endLocalCommandExclusion() }
         guard let importPreview else { return }
         do {
@@ -448,7 +448,7 @@ final class AppModel {
     }
 
     func resetLocalData() async {
-        await beginLocalCommandExclusion()
+        guard beginLocalCommandExclusion() else { return }
         defer { endLocalCommandExclusion() }
         do {
             try await replaceLocalDocument(.starter)
@@ -523,12 +523,21 @@ final class AppModel {
         } catch CalorieMirrorError.documentNotLoaded {
             // A newer local write or a locked journal already superseded this pass.
         } catch {
-            guard pass.generation == storeGeneration else { return }
-            pauseAutomaticSyncIfNeeded(error)
-            cloudNotice = (error as? CalorieCloudOwner.AccessError)?.localizedDescription
-                ?? "Couldn’t finish iCloud sync. Your journal is available on this iPhone."
-            try? await setSyncState(.failed, generation: pass.generation)
+            await handleSyncFailure(error, generation: pass.generation, withinMCPCommand: withinMCPCommand)
         }
+    }
+
+    private func handleSyncFailure(_ error: Error, generation: UUID, withinMCPCommand: Bool) async {
+        guard generation == storeGeneration else { return }
+        if withinMCPCommand && (Task.isCancelled || error is CancellationError || (error as? CKError)?.code == .operationCancelled) {
+            syncRequestedAfterMutation = true
+            return
+        }
+        pauseAutomaticSyncIfNeeded(error)
+        if withinMCPCommand && !pausedForCloudOwner { syncRequestedAfterMutation = true }
+        cloudNotice = (error as? CalorieCloudOwner.AccessError)?.localizedDescription
+            ?? "Couldn’t finish iCloud sync. Your journal is available on this iPhone."
+        try? await setSyncState(.failed, generation: generation)
     }
 
     private func pauseAutomaticSyncIfNeeded(_ error: Error) {
@@ -676,7 +685,8 @@ final class AppModel {
             return ICloudExecutionOutcome(state: .rejected, errorCode: CalorieMCPError.unavailable.rawValue)
         }
         mcpCommandInProgress = true
-        defer { finishMCPCommand() }
+        let generation = storeGeneration
+        let foregroundGeneration = mcpRenewalForegroundGeneration
         let command = Task { await executeBoundMCPJob(job, executor: executor, ownerFingerprint: ownerFingerprint) }
         let deadline = Task {
             do {
@@ -684,14 +694,36 @@ final class AppModel {
                 command.cancel()
             } catch { /* The command finished before its lease expired. */ }
         }
-        defer { deadline.cancel() }
         // Keep the exclusion until the cancelled operation actually returns.
         // A submitted CloudKit change could still have committed.
-        return await withTaskCancellationHandler {
+        let outcome = await withTaskCancellationHandler {
             await command.value
         } onCancel: {
             command.cancel()
         }
+        deadline.cancel()
+        guard generation == storeGeneration, foregroundGeneration == mcpRenewalForegroundGeneration else {
+            finishMCPCommand()
+            return ICloudExecutionOutcome(state: outcome.state == .read || outcome.state == .rejected ? .rejected : .indeterminate,
+                                          errorCode: "consent_changed")
+        }
+        if outcome.state == .applied || outcome.state == .indeterminate {
+            // Report the CloudKit result now. Import is ordinary native sync,
+            // independent of the cancelled claim's deadline, while local
+            // mutations and new claims remain excluded until import returns.
+            Task {
+                defer { finishMCPCommand() }
+                guard generation == storeGeneration, foregroundGeneration == mcpRenewalForegroundGeneration,
+                      cloudAccessEnabled else { return }
+                await synchronize(withinMCPCommand: true)
+                if generation == storeGeneration, document.syncState != .synced, !pausedForCloudOwner {
+                    syncRequestedAfterMutation = true
+                }
+            }
+        } else {
+            finishMCPCommand()
+        }
+        return outcome
     }
 
     private func executeBoundMCPJob(_ job: ICloudExecutionJob, executor: CalorieMCPExecutor,
@@ -712,37 +744,26 @@ final class AppModel {
         } catch {
             return ICloudExecutionOutcome(state: .rejected, errorCode: CalorieMCPError.unavailable.rawValue)
         }
-        let outcome = await executor.execute(job, validate: validate)
-        if outcome.state == .applied || outcome.state == .indeterminate {
-            // The cloud commit can succeed even when the phone's next pull is
-            // interrupted. Leave the truthful CloudKit result intact and use
-            // the normal journal sync status to represent the local outcome.
-            if generation == storeGeneration, foregroundGeneration == mcpRenewalForegroundGeneration, cloudAccessEnabled {
-                await synchronize(withinMCPCommand: true)
-            }
-        }
-        if generation != storeGeneration || foregroundGeneration != mcpRenewalForegroundGeneration {
-            return ICloudExecutionOutcome(state: outcome.state == .read || outcome.state == .rejected ? .rejected : .indeterminate,
-                                          errorCode: "consent_changed")
-        }
-        return outcome
+        return await executor.execute(job, validate: validate)
     }
 
-    private func beginLocalCommandExclusion() async {
-        while mcpCommandInProgress {
-            await withCheckedContinuation { localCommandWaiters.append($0) }
+    private func beginLocalCommandExclusion() -> Bool {
+        // A native command already executing has the same exclusive journal.
+        // Reject immediately so local forms keep their inputs and never queue
+        // repeated taps for a second mutation when the cloud operation returns.
+        guard !mcpCommandInProgress else {
+            message = "ChatGPT is updating your journal. Try again when it finishes."
+            return false
         }
         localCommandExclusions += 1
+        return true
     }
 
     private func endLocalCommandExclusion() { localCommandExclusions -= 1 }
 
     private func finishMCPCommand() {
         mcpCommandInProgress = false
-        let waiters = localCommandWaiters
-        localCommandWaiters.removeAll()
-        for waiter in waiters { waiter.resume() }
-        if cloudAccessEnabled, activeLocalMutations == 0, syncRequestedAfterMutation {
+        if cloudAccessEnabled, mcpRenewalForegroundActive, activeLocalMutations == 0, syncRequestedAfterMutation {
             syncRequestedAfterMutation = false
             Task { await syncNow() }
         }
@@ -1136,7 +1157,7 @@ final class AppModel {
         allowUnread: Bool = false,
         _ operation: (inout CalorieDocument) throws -> Void
     ) async -> Bool {
-        await beginLocalCommandExclusion()
+        guard beginLocalCommandExclusion() else { return false }
         defer { endLocalCommandExclusion() }
         guard hasLoadedDocument || allowUnread else {
             message = "Your journal could not be opened. Retry opening it or restore a backup before making changes."

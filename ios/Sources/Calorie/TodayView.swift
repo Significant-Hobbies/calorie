@@ -453,6 +453,7 @@ private struct EntryEditorView: View {
                         }
                     }
                     .textCase(.lowercase).accessibilityLabel("Save")
+                    .disabled(model.mcpCommandInProgress || model.isSaving)
                 }
             }
         }
@@ -531,7 +532,7 @@ private struct DailyContextEditorView: View {
                         }
                     }
                     .textCase(.lowercase).accessibilityLabel("Save")
-                    .disabled(!weight.isEmpty && Double(weight) == nil)
+                    .disabled(model.mcpCommandInProgress || model.isSaving || (!weight.isEmpty && Double(weight) == nil))
                 }
             }
         }

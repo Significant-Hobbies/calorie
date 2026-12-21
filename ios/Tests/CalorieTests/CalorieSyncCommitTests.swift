@@ -343,7 +343,7 @@ final class CalorieSyncCommitTests: XCTestCase {
         } catch CalorieCloudOwner.AccessError.confirmationRequired {}
     }
 
-    func testMCPExecutionRequiresOwnerAndImportsBeforeWaitingLocalMutation() async throws {
+    func testMCPExecutionRequiresOwnerAndImportBeforeLocalRetry() async throws {
         let f = try CommitFixture(verifyCloudOwner: true, useCloudKit: true)
         defer { f.cleanup() }
         try await f.store.save(CalorieDocument())
@@ -355,6 +355,7 @@ final class CalorieSyncCommitTests: XCTestCase {
 
         let fixture = MCPExecutorFixture()
         let gate = MCPTestGate()
+        let importGate = MCPTestGate()
         fixture.store.beforeSave = { await gate.suspend() }
         fixture.store.onCommit = { writes in
             let encoder = JSONEncoder()
@@ -365,6 +366,7 @@ final class CalorieSyncCommitTests: XCTestCase {
                              payload: try write.payload.map { try encoder.encode($0) })
             }
             await f.transport.push(records)
+            await f.transport.onPull { await importGate.suspend() }
         }
         let unverified = try fixture.job("create_journal_record", args: fixture.createFood)
         let wrongOwner = try fixture.job("create_journal_record", args: fixture.createFood,
@@ -375,40 +377,50 @@ final class CalorieSyncCommitTests: XCTestCase {
         }
         XCTAssertTrue(fixture.store.batches.isEmpty)
         let job = try fixture.job("create_journal_record", args: fixture.createFood,
+                                  expiresAt: .now.addingTimeInterval(2),
                                   ownerFingerprint: CalorieCloudOwner.fingerprint(for: "initial-icloud-owner"))
         let remote = Task { await f.model.executeMCPJob(job, executor: fixture.executor) }
         await gate.waitUntilEntered()
         XCTAssertFalse(f.model.canPollMCPExecution)
-        let localStarted = MCPTestGate()
-        let local = Task {
-            localStarted.signal()
-            await f.model.addWater(150)
-        }
-        await localStarted.waitUntilEntered()
-        XCTAssertTrue(f.model.document.waterEntries.isEmpty, "Local mutation must wait for cloud command import")
         XCTAssertTrue(f.model.mcpCommandInProgress)
-        let quickLogFood = Food(name: "Local test food", servingName: "1 serving",
-                                nutrients: Nutrients(calories: 35, protein: 2, carbohydrates: 5, fibre: 1))
-        let quickLogStarted = MCPTestGate()
-        let quickLog = Task {
-            quickLogStarted.signal()
-            return await f.model.submitQuickLog(quickLogFood, servings: 1, meal: .snack, at: f.model.selectedDate)
+        let localFood = Food(name: "Local test food", servingName: "1 serving",
+                             nutrients: Nutrients(calories: 35, protein: 2, carbohydrates: 5, fibre: 1))
+        for _ in 0..<2 {
+            let foodSaved = await f.model.saveFood(localFood)
+            let logged = await f.model.submitQuickLog(localFood, servings: 1, meal: .snack, at: f.model.selectedDate)
+            XCTAssertFalse(foodSaved, "Busy saves must be rejected immediately instead of queued")
+            XCTAssertFalse(logged, "Repeated quick-log taps must not queue entries")
         }
-        await quickLogStarted.waitUntilEntered()
-        XCTAssertTrue(f.model.isSubmittingQuickLog)
-        let duplicate = await f.model.submitQuickLog(quickLogFood, servings: 1, meal: .snack, at: f.model.selectedDate)
-        XCTAssertFalse(duplicate, "Repeated taps must not queue the same pending quick log")
+        await f.model.addWater(150)
+        XCTAssertTrue(f.model.document.waterEntries.isEmpty)
         XCTAssertTrue(f.model.document.foodEntries.isEmpty)
+        XCTAssertTrue(f.model.document.foods.isEmpty)
         gate.release()
+        // The actual cloud receipt may finish before the native pull.
         let outcome = await remote.value
         XCTAssertEqual(outcome.state, .applied)
-        await local.value
-        let logged = await quickLog.value
-        XCTAssertTrue(logged)
-        XCTAssertEqual(f.model.document.foodEntries.count, 1)
+        await importGate.waitUntilEntered()
+        XCTAssertTrue(f.model.mcpCommandInProgress)
+        XCTAssertFalse(f.model.canPollMCPExecution)
+        try await Task.sleep(for: .seconds(max(0, job.expiresAt.timeIntervalSinceNow) + 0.1))
+        await f.transport.onPull {}
+        importGate.release()
+        for _ in 0..<100 where f.model.mcpCommandInProgress {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertFalse(f.model.mcpCommandInProgress)
-        XCTAssertFalse(f.model.isSubmittingQuickLog)
+        XCTAssertTrue(f.model.canPollMCPExecution, "Post-commit import must outlive the claim deadline")
         XCTAssertTrue(f.model.document.foods.contains { $0.id == fixture.foodID })
+        XCTAssertTrue(f.model.document.foodEntries.isEmpty)
+
+        let foodSaved = await f.model.saveFood(localFood)
+        let logged = await f.model.submitQuickLog(localFood, servings: 1, meal: .snack, at: f.model.selectedDate)
+        await f.model.addWater(150)
+        XCTAssertTrue(foodSaved)
+        XCTAssertTrue(logged)
+        XCTAssertEqual(f.model.document.foods.filter { $0.id == localFood.id }.count, 1)
+        XCTAssertEqual(f.model.document.foodEntries.count, 1)
+        XCTAssertFalse(f.model.isSubmittingQuickLog)
         XCTAssertEqual(f.model.document.waterEntries.map(\.millilitres), [150])
 
         await f.currentOwner.setID("different-icloud-owner")

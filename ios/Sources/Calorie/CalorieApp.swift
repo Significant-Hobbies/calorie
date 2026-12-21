@@ -101,8 +101,11 @@ struct CalorieApp: App {
                     while !Task.isCancelled, shouldRenewMCPAccess {
                         if !mcpExecution.isBusy, model.canPollMCPExecution,
                            [.enrolled, .pendingEnrollment].contains(mcpExecution.status.state) {
-                            await mcpExecution.poll(capabilities: CalorieMCPExecutor.capabilities) { [model] job in
-                                await model.executeMCPJob(job, executor: CalorieMCPExecutor(store: CalorieMCPCloudStore()))
+                            if model.mcpExecutionNotice != nil { try? await model.validateMCPExecutionAccess() }
+                            if model.canPollMCPExecution, model.mcpExecutionNotice == nil {
+                                await mcpExecution.poll(capabilities: CalorieMCPExecutor.capabilities) { [model] job in
+                                    await model.executeMCPJob(job, executor: CalorieMCPExecutor(store: CalorieMCPCloudStore()))
+                                }
                             }
                         }
                         do { try await Task.sleep(for: .seconds(5)) }
