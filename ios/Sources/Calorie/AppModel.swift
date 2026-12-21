@@ -33,6 +33,7 @@ final class AppModel {
     private(set) var mcpRenewalForegroundActive = false
     private var mcpRenewalForegroundGeneration = UUID()
     private(set) var mcpCommandInProgress = false
+    private var mcpImportPending = false
     private(set) var isSubmittingQuickLog = false
     private var localCommandExclusions = 0
     private(set) var mcpExecutionNotice: String?
@@ -148,9 +149,9 @@ final class AppModel {
     }
 
     func load(restoringCloud: Bool = false) async {
+        defer { isLoading = false }
         guard beginLocalCommandExclusion() else { return }
         defer { endLocalCommandExclusion() }
-        defer { isLoading = false }
         do {
             let arguments = Self.demoArguments
             if arguments.contains("--recovery-demo") { throw CocoaError(.fileReadCorruptFile) }
@@ -656,7 +657,7 @@ final class AppModel {
     }
 
     var canPollMCPExecution: Bool {
-        isMCPExecutionJournalReady && !mcpCommandInProgress && !isSyncing && !isSaving && localCommandExclusions == 0
+        isMCPExecutionJournalReady && !mcpCommandInProgress && !mcpImportPending && !isSyncing && !isSaving && localCommandExclusions == 0
     }
 
     func clearMCPExecutionNotice() { mcpExecutionNotice = nil }
@@ -708,22 +709,31 @@ final class AppModel {
                                           errorCode: "consent_changed")
         }
         if outcome.state == .applied || outcome.state == .indeterminate {
-            // Report the CloudKit result now. Import is ordinary native sync,
-            // independent of the cancelled claim's deadline, while local
-            // mutations and new claims remain excluded until import returns.
-            Task {
-                defer { finishMCPCommand() }
-                guard generation == storeGeneration, foregroundGeneration == mcpRenewalForegroundGeneration,
-                      cloudAccessEnabled else { return }
-                await synchronize(withinMCPCommand: true)
-                if generation == storeGeneration, document.syncState != .synced, !pausedForCloudOwner {
-                    syncRequestedAfterMutation = true
-                }
-            }
-        } else {
-            finishMCPCommand()
+            queueMCPImport(generation: generation, foregroundGeneration: foregroundGeneration,
+                           ownerFingerprint: ownerFingerprint)
         }
+        finishMCPCommand()
         return outcome
+    }
+
+    private func queueMCPImport(generation: UUID, foregroundGeneration: UUID, ownerFingerprint: String) {
+        // The authoritative commit is complete. Import through the ordinary
+        // mirror path, whose local-write generation checks preserve in-flight
+        // native edits. Only additional device claims wait for the pull.
+        mcpImportPending = true
+        Task {
+            defer { mcpImportPending = false }
+            do {
+                try await validateBoundMCPJournal(foregroundGeneration: foregroundGeneration,
+                                                  expectedFingerprint: ownerFingerprint)
+            } catch { return }
+            guard generation == storeGeneration else { return }
+            await syncNow()
+            if generation == storeGeneration, foregroundGeneration == mcpRenewalForegroundGeneration,
+               document.syncState != .synced, !pausedForCloudOwner {
+                await syncNow()
+            }
+        }
     }
 
     private func executeBoundMCPJob(_ job: ICloudExecutionJob, executor: CalorieMCPExecutor,
@@ -763,7 +773,7 @@ final class AppModel {
 
     private func finishMCPCommand() {
         mcpCommandInProgress = false
-        if cloudAccessEnabled, mcpRenewalForegroundActive, activeLocalMutations == 0, syncRequestedAfterMutation {
+        if !mcpImportPending, cloudAccessEnabled, mcpRenewalForegroundActive, activeLocalMutations == 0, syncRequestedAfterMutation {
             syncRequestedAfterMutation = false
             Task { await syncNow() }
         }

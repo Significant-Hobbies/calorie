@@ -343,7 +343,7 @@ final class CalorieSyncCommitTests: XCTestCase {
         } catch CalorieCloudOwner.AccessError.confirmationRequired {}
     }
 
-    func testMCPExecutionRequiresOwnerAndImportBeforeLocalRetry() async throws {
+    func testMCPExecutionRequiresOwnerAndPreservesLocalEditsDuringImport() async throws {
         let f = try CommitFixture(verifyCloudOwner: true, useCloudKit: true)
         defer { f.cleanup() }
         try await f.store.save(CalorieDocument())
@@ -400,24 +400,26 @@ final class CalorieSyncCommitTests: XCTestCase {
         let outcome = await remote.value
         XCTAssertEqual(outcome.state, .applied)
         await importGate.waitUntilEntered()
-        XCTAssertTrue(f.model.mcpCommandInProgress)
-        XCTAssertFalse(f.model.canPollMCPExecution)
-        try await Task.sleep(for: .seconds(max(0, job.expiresAt.timeIntervalSinceNow) + 0.1))
-        await f.transport.onPull {}
-        importGate.release()
-        for _ in 0..<100 where f.model.mcpCommandInProgress {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        XCTAssertFalse(f.model.mcpCommandInProgress)
-        XCTAssertTrue(f.model.canPollMCPExecution, "Post-commit import must outlive the claim deadline")
-        XCTAssertTrue(f.model.document.foods.contains { $0.id == fixture.foodID })
-        XCTAssertTrue(f.model.document.foodEntries.isEmpty)
-
+        XCTAssertFalse(f.model.mcpCommandInProgress, "Native edits must remain usable during a stalled import")
+        XCTAssertFalse(f.model.canPollMCPExecution, "Another remote claim must wait for native consistency")
+        let second = await f.model.executeMCPJob(job, executor: fixture.executor)
+        XCTAssertEqual(second.state, .rejected)
         let foodSaved = await f.model.saveFood(localFood)
         let logged = await f.model.submitQuickLog(localFood, servings: 1, meal: .snack, at: f.model.selectedDate)
         await f.model.addWater(150)
         XCTAssertTrue(foodSaved)
         XCTAssertTrue(logged)
+        XCTAssertEqual(f.model.document.foods.filter { $0.id == localFood.id }.count, 1)
+        XCTAssertEqual(f.model.document.foodEntries.count, 1)
+
+        try await Task.sleep(for: .seconds(max(0, job.expiresAt.timeIntervalSinceNow) + 0.1))
+        await f.transport.onPull {}
+        importGate.release()
+        for _ in 0..<200 where !f.model.canPollMCPExecution {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(f.model.canPollMCPExecution, "Normal import must outlive the claim deadline and converge after local edits")
+        XCTAssertTrue(f.model.document.foods.contains { $0.id == fixture.foodID })
         XCTAssertEqual(f.model.document.foods.filter { $0.id == localFood.id }.count, 1)
         XCTAssertEqual(f.model.document.foodEntries.count, 1)
         XCTAssertFalse(f.model.isSubmittingQuickLog)
