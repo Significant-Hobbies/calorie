@@ -1,0 +1,290 @@
+import CalorieCore
+import Foundation
+import PersonalSyncKit
+import XCTest
+@testable import Calorie
+
+private actor HostedSourceFixture: CalorieHostedSource {
+    let fingerprint = CalorieCloudOwner.fingerprint(for: "synthetic-hosted-owner")
+    private(set) var marker = false
+    private(set) var verifiedUnchanged = false
+    init(marker: Bool = false) { self.marker = marker }
+    func verifiedFingerprint(mayBind: Bool) async throws -> String { fingerprint }
+    func markerExists(expected: String?) async throws -> Bool { marker }
+    func requireSourceWritable() async throws { if marker { throw CalorieHostedCloudFence.Failure.hostedMarker } }
+    func create(expected: String) async throws { marker = true }
+    func removeAfterCancellation(expected: String) async throws { marker = false }
+    func snapshot(expected: String) async throws -> (records: [MirrorRecord], token: Data) {
+        guard marker else { throw CalorieHostedCloudFence.Failure.invalidSource }
+        return ([], Data("frozen source".utf8))
+    }
+    func verifyUnchanged(token: Data, expected: String) async throws {
+        guard marker, token == Data("frozen source".utf8) else { throw CalorieHostedCloudFence.Failure.sourceChanged }
+        verifiedUnchanged = true
+    }
+}
+
+private actor HostedMirrorFixture: MirrorTransport {
+    let id = "synthetic-iCloud"
+    private(set) var pushes = 0
+    func availability() async -> MirrorAvailability { .available }
+    func pull(since token: Data?) async throws -> MirrorPullPage { MirrorPullPage(records: [], nextToken: nil) }
+    func push(_ records: [MirrorRecord]) async throws { pushes += 1 }
+}
+
+private actor HostedTransportFixture: CalorieHostedTransport {
+    let epoch = UUID().uuidString.lowercased()
+    private var enrolled = false
+    private var active = false
+    private var frozen = false
+    private var mcpAllowed = false
+    private var consentRevision: Int64 = 1
+    private(set) var authorizeCalls = 0
+    private var frozenSequence = 0
+    private(set) var eraseCalls: [Data] = []
+    private var loseEraseAck = true
+    private var changes: [HostedVersionedRecord] = []
+    private var stageReceipts: [String: CalorieHostedWire.Receipt] = [:]
+    private var commitReceipts: [String: CalorieHostedWire.Receipt] = [:]
+    private(set) var stageCalls: [Data] = []
+    private(set) var commitCalls: [Data] = []
+    private(set) var stagedKinds: Set<String> = []
+    private var loseStageAck = true
+    private var loseCommitAck = true
+    private let store: CalorieStore
+    private let source: HostedSourceFixture
+
+    init(store: CalorieStore, source: HostedSourceFixture) {
+        self.store = store
+        self.source = source
+    }
+
+    func localIdentityStatus() async throws -> HostedJournalIdentityStatus { enrolled ? .enrolled : .notEnrolled }
+    func enroll(ticket: String, confirmed: Bool) async throws -> HostedJournalAuthority {
+        guard confirmed, await source.marker, try await store.loadEnvelope().hosted?.phase == .preparing else { throw HostedJournalError.confirmationRequired }
+        enrolled = true
+        return try await authority()
+    }
+
+    func authority() async throws -> HostedJournalAuthority {
+        guard enrolled else { throw HostedJournalError.enrollmentRequired }
+        let data = try JSONSerialization.data(withJSONObject: ["epoch": epoch, "state": frozen ? "frozen" : active ? "active" : "staging", "sequence": frozen ? frozenSequence : changes.count,
+                                                               "consentRevision": consentRevision, "mcpAllowed": mcpAllowed, "nativeAllowed": !frozen, "nativeRevision": frozen ? 2 : 1])
+        return try CalorieHostedWire.decode(HostedJournalAuthority.self, from: data)
+    }
+
+    func forgetRetiredEnrollment(confirmed: Bool) async throws { enrolled = false }
+
+    func request(_ operation: HostedJournalOperation, payload: Data, confirmed: Bool) async throws -> Data {
+        switch operation {
+        case .stage:
+            stageCalls.append(payload)
+            let request = try CalorieHostedWire.decode(CalorieHostedWire.Stage.self, from: payload)
+            if let receipt = stageReceipts[request.requestId] { return try CalorieHostedWire.encode(receipt) }
+            let records = request.records.map { item in
+                stagedKinds.insert(item.kind)
+                return HostedJournalRecord(kind: item.kind, id: item.id, version: UUID().uuidString.lowercased(), modifiedAt: item.sourceModifiedAt, payload: item.payload)
+            }
+            let receipt = commit(records)
+            stageReceipts[request.requestId] = receipt
+            if loseStageAck { loseStageAck = false; throw HostedJournalError.networkUnavailable }
+            return try CalorieHostedWire.encode(receipt)
+        case .activate:
+            let request = try CalorieHostedWire.decode(CalorieHostedWire.Activate.self, from: payload)
+            guard confirmed, await source.verifiedUnchanged, request.count == changes.count, request.epoch == epoch else { throw HostedJournalError.invalidPayload }
+            active = true
+            mcpAllowed = true
+            consentRevision += 1
+            return try CalorieHostedWire.encode(await authority())
+        case .commit:
+            commitCalls.append(payload)
+            let request = try CalorieHostedWire.decode(CalorieHostedWire.Commit.self, from: payload)
+            if let receipt = commitReceipts[request.requestId] { return try CalorieHostedWire.encode(receipt) }
+            guard active, request.epoch == epoch else { throw HostedJournalError.invalidPayload }
+            let records = request.mutations.map { item in
+                HostedJournalRecord(kind: item.kind, id: item.id, version: UUID().uuidString.lowercased(), modifiedAt: 100, payload: item.payload)
+            }
+            let receipt = commit(records)
+            commitReceipts[request.requestId] = receipt
+            if loseCommitAck { loseCommitAck = false; throw HostedJournalError.networkUnavailable }
+            return try CalorieHostedWire.encode(receipt)
+        case .authorizeMcp:
+            let request = try CalorieHostedWire.decode(CalorieHostedWire.AuthorizeMcp.self, from: payload)
+            guard confirmed, request.confirm, request.epoch == epoch, request.consentRevision == consentRevision,
+                  active, !frozen, !mcpAllowed else { throw HostedJournalError.invalidPayload }
+            authorizeCalls += 1
+            consentRevision += 1
+            mcpAllowed = true
+            return try CalorieHostedWire.encode(await authority())
+        case .erase:
+            eraseCalls.append(payload)
+            let request = try CalorieHostedWire.decode(CalorieHostedWire.Erase.self, from: payload)
+            var latest: [String: HostedVersionedRecord] = [:]
+            for change in changes { latest[change.record.key] = change }
+            var exported = HostedJournalState(phase: .active, ownerFingerprint: String(repeating: "a", count: 64))
+            exported.epoch = epoch
+            exported.cursor = Int64(changes.count)
+            exported.records = latest
+            let proof = try HostedJournalExportProof(state: exported)
+            guard confirmed, request.confirm, request.epoch == proof.epoch, request.sequence == proof.sequence,
+                  request.count == proof.count, request.digest == proof.digest else { throw HostedJournalError.server(code: "conflict", status: 409) }
+            frozenSequence = changes.count
+            frozen = true
+            mcpAllowed = false
+            consentRevision += 1
+            changes.removeAll()
+            stageReceipts.removeAll()
+            commitReceipts.removeAll()
+            if loseEraseAck { loseEraseAck = false; throw HostedJournalError.networkUnavailable }
+            return try CalorieHostedWire.encode(await authority())
+        case .changes:
+            let request = try CalorieHostedWire.decode(CalorieHostedWire.Changes.self, from: payload)
+            let page = Array(changes.filter { $0.sequence > request.cursor }.prefix(request.limit))
+            let cursor = page.last?.sequence ?? request.cursor
+            return try CalorieHostedWire.encode(CalorieHostedWire.Page(changes: page, nextCursor: cursor, hasMore: cursor < Int64(changes.count)))
+        default: throw HostedJournalError.invalidPayload
+        }
+    }
+
+    func revokeMcpForTest() { mcpAllowed = false; consentRevision += 1 }
+
+    private func commit(_ records: [HostedJournalRecord]) -> CalorieHostedWire.Receipt {
+        for record in records { changes.append(HostedVersionedRecord(record: record, sequence: Int64(changes.count + 1))) }
+        return CalorieHostedWire.Receipt(records: records, sequence: Int64(changes.count))
+    }
+}
+
+@MainActor
+final class CalorieHostedJournalTests: XCTestCase {
+    private func model(store: CalorieStore, source: HostedSourceFixture, client: HostedTransportFixture, mirror: HostedMirrorFixture) -> AppModel {
+        let directory = store.fileURL.deletingLastPathComponent()
+        let runtime = MirrorRuntime(transports: [mirror], store: MirrorBookkeepingStore(fileURL: directory.appending(path: "mirror.json")))
+        let owner = CalorieCloudOwner(fileURL: directory.appending(path: "owner")) { "synthetic-hosted-owner" }
+        let model = AppModel(store: store, useCloudKit: true, mirror: runtime, cloudOwner: owner, hostedClient: client, hostedFence: source)
+        model.setCloudAccess(true)
+        model.setMCPRenewalForegroundActive(true)
+        return model
+    }
+
+    func testMigrationResumesExactStageAfterLostReplyAndNativeEditReplaysExactCommit() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
+        var initial = CalorieDocument.sample
+        let date = Date(timeIntervalSince1970: 1_798_000_000)
+        initial.routineCheckIns = [RoutineCheckIn(routineID: initial.routines[0].id, date: date)]
+        initial.goalCycleSessions = [GoalCycleSession(id: UUID(), kind: .cut, goal: "Synthetic goal", startOn: "2026-12-23", endOn: nil, calorieRange: nil, proteinRange: nil, createdAt: date, updatedAt: date)]
+        initial.syncState = .synced
+        try await store.save(initial)
+        let source = HostedSourceFixture()
+        let client = HostedTransportFixture(store: store, source: source)
+        let mirror = HostedMirrorFixture()
+        let first = model(store: store, source: source, client: client, mirror: mirror)
+        await first.load()
+        await first.connectHosted(ticket: String(repeating: "c", count: 64), confirmed: true)
+        let interrupted = try await store.loadEnvelope()
+        XCTAssertEqual(interrupted.hosted?.phase, .staging)
+        let reserved = try XCTUnwrap(interrupted.hosted?.migration?.reservedStage)
+        let stagesBefore = await client.stageCalls
+        XCTAssertEqual(stagesBefore, [reserved])
+        let restored = model(store: store, source: source, client: client, mirror: mirror)
+        await restored.load()
+        await restored.connectHosted(ticket: "", confirmed: true)
+        XCTAssertEqual(restored.hostedState?.phase, .active)
+        XCTAssertNil(restored.hostedState?.migration)
+        let calls = await client.stageCalls
+        XCTAssertEqual(Array(calls.prefix(2)), [reserved, reserved])
+        let kinds = await client.stagedKinds
+        XCTAssertEqual(kinds, ["food", "foodEntry", "waterEntry", "weightEntry", "routine", "checkIn", "goalCycle", "profile", "cycleContext", "theme", "dailyNote"])
+        restored.setMCPRenewalForegroundActive(false)
+        while restored.isSyncing { await Task.yield() }
+        XCTAssertEqual(restored.document.foodEntries, initial.foodEntries)
+        let food = Food(name: "Offline synthetic", servingName: "portion", nutrients: Nutrients(calories: 10), isCustom: true)
+        let saved = await restored.saveFood(food)
+        XCTAssertTrue(saved)
+        XCTAssertEqual(restored.hostedPendingCount, 1)
+        // Let the ordinary mutation-scheduled pass observe the offline state
+        // before explicitly making the foreground transport available.
+        await Task.yield()
+        restored.setMCPRenewalForegroundActive(true)
+        await restored.syncNow()
+        XCTAssertEqual(restored.hostedPendingCount, 1)
+        let pending = try await store.loadEnvelope()
+        let wire = try XCTUnwrap(pending.hosted?.outbox.first?.wirePayload)
+        await restored.syncNow()
+        for _ in 0..<100 where restored.hostedPendingCount != 0 || restored.isSyncing {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(restored.hostedPendingCount, 0, restored.hostedNotice ?? "Pending receipt was not settled")
+        let commits = await client.commitCalls
+        XCTAssertEqual(commits, [wire, wire])
+        XCTAssertEqual(restored.document.foods.filter { $0.id == food.id }.count, 1)
+        let pushes = await mirror.pushes
+        XCTAssertEqual(pushes, 0)
+        await client.revokeMcpForTest()
+        await restored.syncNow()
+        XCTAssertEqual(restored.hostedMcpAllowed, false)
+        await restored.authorizeHostedMcp(confirmed: false)
+        XCTAssertEqual(restored.hostedMcpAllowed, false)
+        await restored.authorizeHostedMcp(confirmed: true)
+        XCTAssertEqual(restored.hostedMcpAllowed, true)
+        let authorizations = await client.authorizeCalls
+        XCTAssertEqual(authorizations, 1)
+        let preparedBackup = await restored.prepareHostedErasureExport()
+        let backup = try XCTUnwrap(preparedBackup)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let exported = try decoder.decode(CalorieJournalEnvelope.self, from: backup.data)
+        XCTAssertEqual(exported.hosted?.records.count, backup.proof.count)
+        await restored.eraseHosted(proof: backup.proof, confirmed: true)
+        XCTAssertEqual(restored.hostedState?.phase, .erasing)
+        XCTAssertNotNil(restored.hostedState?.erasureRequest)
+        await restored.eraseHosted(proof: nil, confirmed: true)
+        XCTAssertEqual(restored.hostedState?.phase, .localAfterErasure)
+        XCTAssertEqual(restored.document.syncState, .localOnly)
+        let erases = await client.eraseCalls
+        XCTAssertEqual(erases.count, 1)
+        let marker = await source.marker
+        XCTAssertTrue(marker)
+        let localSaved = await restored.saveFood(Food(name: "After erasure local only", servingName: "portion", nutrients: .zero))
+        XCTAssertTrue(localSaved)
+        XCTAssertEqual(restored.hostedPendingCount, 0)
+        XCTAssertEqual(restored.document.syncState, .localOnly)
+        let finalPushes = await mirror.pushes
+        XCTAssertEqual(finalPushes, 0)
+    }
+
+    func testExistingMarkerFencesFreshInstallBeforeAnyMirrorPush() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
+        let source = HostedSourceFixture(marker: true)
+        let client = HostedTransportFixture(store: store, source: source)
+        let mirror = HostedMirrorFixture()
+        let fresh = model(store: store, source: source, client: client, mirror: mirror)
+        await fresh.load(restoringCloud: true)
+        let envelope = try await store.loadEnvelope()
+        XCTAssertEqual(envelope.hosted?.phase, .recovering)
+        XCTAssertNil(envelope.hosted?.epoch)
+        let pushes = await mirror.pushes
+        XCTAssertEqual(pushes, 0)
+        let saved = await fresh.saveFood(Food(name: "Should remain blocked", servingName: "portion", nutrients: .zero))
+        XCTAssertFalse(saved)
+    }
+
+    func testWireUsesExplicitNullsAndPreservesUnknownNativeFields() throws {
+        let id = UUID().uuidString.lowercased()
+        let data = try CalorieHostedWire.encode(CalorieHostedWire.Commit(epoch: id, requestId: id, mutations: [HostedJournalMutation(kind: "dailyNote", id: "2026-12-23", payload: nil, expectedVersion: nil)]))
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let mutation = try XCTUnwrap((root["mutations"] as? [[String: Any]])?.first)
+        XCTAssertTrue(mutation["payload"] is NSNull)
+        XCTAssertTrue(mutation["expectedVersion"] is NSNull)
+        let result = try CalorieHostedWire.mergeNativeFields(raw: #"{"name":"old","future":"keep","nutrients":{"calories":5,"future":7}}"#,
+                                                            before: #"{"name":"old","nutrients":{"calories":5}}"#,
+                                                            after: #"{"name":"new","nutrients":{"calories":10}}"#)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(result).utf8)) as? [String: Any])
+        XCTAssertEqual(json["name"] as? String, "new")
+        XCTAssertEqual(json["future"] as? String, "keep")
+        XCTAssertEqual((json["nutrients"] as? [String: Int])?["future"], 7)
+    }
+}

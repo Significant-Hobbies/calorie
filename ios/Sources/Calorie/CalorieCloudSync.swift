@@ -57,13 +57,15 @@ actor CalorieCloudOwner {
 struct CalorieCloudTransport: MirrorTransport {
     let base: any MirrorTransport
     let owner: CalorieCloudOwner
+    var fence: CalorieHostedCloudFence? = nil
     var id: String { base.id }
 
     func availability() async -> MirrorAvailability { await base.availability() }
 
     func beginSynchronization() async throws -> any MirrorTransport {
         try await validateSynchronization()
-        return CalorieCloudTransport(base: try await base.beginSynchronization(), owner: owner)
+        try await fence?.requireSourceWritable()
+        return CalorieCloudTransport(base: try await base.beginSynchronization(), owner: owner, fence: fence)
     }
 
     func validateSynchronization() async throws {
@@ -73,13 +75,16 @@ struct CalorieCloudTransport: MirrorTransport {
 
     func pull(since token: Data?) async throws -> MirrorPullPage {
         try await validateSynchronization()
+        try await fence?.requireSourceWritable()
         let page = try await base.pull(since: token)
         try await validateSynchronization()
+        try await fence?.requireSourceWritable()
         return page
     }
 
     func push(_ records: [MirrorRecord]) async throws {
         try await validateSynchronization()
+        try await fence?.requireSourceWritable()
         try await base.push(records)
     }
 }
@@ -87,6 +92,7 @@ struct CalorieCloudTransport: MirrorTransport {
 struct CalorieCloudSync {
     let runtime: MirrorRuntime
     let owner: CalorieCloudOwner
+    let hostedFence: CalorieHostedCloudFence
 
     init(directory: URL) {
         let identifier = "iCloud.com.significanthobbies.calorie"
@@ -98,10 +104,13 @@ struct CalorieCloudSync {
             return try await container.userRecordID().recordName
         }
         self.owner = owner
+        let fence = CalorieHostedCloudFence(container: container, owner: owner)
+        hostedFence = fence
         runtime = MirrorRuntime(
             transports: [CalorieCloudTransport(
                 base: CloudKitMirrorTransport(containerIdentifier: identifier),
-                owner: owner
+                owner: owner,
+                fence: fence
             )],
             // Keep the existing zone, record schema, and local tombstone ledger.
             store: MirrorBookkeepingStore(fileURL: directory.appending(path: "mirror-sync.json"))

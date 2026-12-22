@@ -20,7 +20,7 @@ struct CalorieApp: App {
     init() {
         let fixture = PersistentJournalFixture.fromLaunchArguments()
         self.fixture = fixture
-        let demoFlags = ["--fresh-demo", "--onboarding-demo", "--recovery-demo"]
+        let demoFlags = ["--fresh-demo", "--onboarding-demo", "--recovery-demo", "--hosted-journal-demo"]
         let isDemo = ProcessInfo.processInfo.arguments.contains(where: demoFlags.contains)
         self.isDemo = isDemo
         _model = State(initialValue: fixture?.makeModel() ?? (isDemo ? AppModel() : AppModel(useCloudKit: true)))
@@ -95,6 +95,14 @@ struct CalorieApp: App {
                         catch { return }
                     }
                 }
+                .task(id: model.shouldSyncHosted) {
+                    guard model.shouldSyncHosted else { return }
+                    while !Task.isCancelled, model.shouldSyncHosted {
+                        await model.syncNow()
+                        do { try await Task.sleep(for: .seconds(15)) }
+                        catch { return }
+                    }
+                }
                 .task(id: shouldRenewMCPAccess) {
                     guard shouldRenewMCPAccess else { return }
                     await mcpExecution.refreshStatus()
@@ -156,7 +164,7 @@ struct CalorieApp: App {
     }
 
     private var shouldRenewMCPAccess: Bool {
-        !isFixture && access.state == .authorized && model.mcpRenewalForegroundActive && model.hasLoadedDocument && !model.needsCloudConfirmation
+        !isFixture && access.state == .authorized && model.mcpRenewalForegroundActive && model.hasLoadedDocument && !model.needsCloudConfirmation && model.hostedState == nil && !model.hostedBusy
     }
 
     @ViewBuilder

@@ -362,6 +362,23 @@ final class CalorieUITests: XCTestCase {
         XCTAssertTrue(connect.waitForExistence(timeout: 3))
     }
 
+    func testHostedJournalShowsIndependentAuthorityAndExportControl() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--hosted-journal-demo", "--you-demo", "-calorie-illustrated-onboarding-seen-v1", "YES"]
+        app.launch()
+        let export = app.buttons["calorie.hosted.export-erasure"]
+        for _ in 0..<6 where !export.isHittable { app.swipeUp() }
+        XCTAssertTrue(export.isHittable)
+        XCTAssertTrue(app.buttons["calorie.hosted.disconnect"].exists)
+        XCTAssertTrue(app.descendants(matching: .any)["calorie.hosted.status"].exists)
+        XCTAssertFalse(app.buttons["calorie.mcp-execution.connect"].exists)
+        XCTAssertFalse(app.buttons["calorie.mcp-renewal.connect"].exists)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Hosted journal settings"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
+
     func testFoodsExposeEditAndArchiveActions() {
         let app = XCUIApplication()
         app.launchArguments = ["--fresh-demo", "-calorie-illustrated-onboarding-seen-v1", "YES"]

@@ -37,6 +37,17 @@ final class AppModel {
     private(set) var isSubmittingQuickLog = false
     private var localCommandExclusions = 0
     private(set) var mcpExecutionNotice: String?
+    private(set) var hostedState: HostedJournalState?
+    private(set) var hostedBusy = false
+    private(set) var hostedNotice: String?
+    @ObservationIgnored private var hostedTransport: (any CalorieHostedTransport)?
+    private var hostedClient: any CalorieHostedTransport {
+        if let hostedTransport { return hostedTransport }
+        let client = HostedJournalClient(product: .calorie)
+        hostedTransport = client
+        return client
+    }
+    private var hostedFence: (any CalorieHostedSource)?
 
     private let store: CalorieStore
     private var mirror: MirrorRuntime?
@@ -50,7 +61,8 @@ final class AppModel {
     private var cloudAccessEnabled: Bool
     private var pausedForCloudOwner = false
     private var canScheduleSync: Bool {
-        mirror != nil && cloudAccessEnabled && !pausedForCloudOwner
+        if hostedState != nil { return hostedState?.phase == .active && cloudAccessEnabled }
+        return mirror != nil && cloudAccessEnabled && !pausedForCloudOwner
     }
     private(set) var legacyImport: CloudJournalSnapshot?
 
@@ -59,12 +71,16 @@ final class AppModel {
         useCloudKit: Bool = false,
         mirror: MirrorRuntime? = nil,
         cloudOwner: CalorieCloudOwner? = nil,
-        interactionMetrics: LocalInteractionMetricsStore? = nil
+        interactionMetrics: LocalInteractionMetricsStore? = nil,
+        hostedClient: (any CalorieHostedTransport)? = nil,
+        hostedFence: (any CalorieHostedSource)? = nil
     ) {
         self.store = store
         self.mirror = mirror
         self.cloudOwner = cloudOwner
         self.useCloudKit = useCloudKit
+        self.hostedTransport = hostedClient
+        self.hostedFence = hostedFence
         cloudAccessEnabled = !useCloudKit && cloudOwner == nil
         self.interactionMetrics = interactionMetrics ?? LocalInteractionMetricsStore(
             fileURL: store.fileURL.deletingLastPathComponent().appending(path: "interaction-metrics-v1.json")
@@ -88,12 +104,23 @@ final class AppModel {
 
     var cloudStatusText: String {
         if isSyncing { return "Syncing" }
+        if let hostedState {
+            switch hostedState.phase {
+            case .active: return document.syncState == .conflict ? "Conflict needs attention" : CalorieSyncStatusCopy.text(for: document.syncState)
+            case .preparing, .staging: return "Hosted setup pending"
+            case .recovering: return "Recover hosted journal"
+            case .retired: return "Device disconnected"
+            case .erasing: return "Verifying erasure"
+            case .localAfterErasure: return "On this device"
+            }
+        }
         if needsCloudConfirmation { return "On this device" }
         return CalorieSyncStatusCopy.text(for: document.syncState)
     }
 
     var cloudStatusSymbol: String {
-        CalorieSyncStatusCopy.symbol(for: needsCloudConfirmation ? .localOnly : document.syncState)
+        if let hostedState, hostedState.phase != .active { return hostedState.phase == .localAfterErasure ? "iphone.gen3" : "pause.circle" }
+        return CalorieSyncStatusCopy.symbol(for: needsCloudConfirmation ? .localOnly : document.syncState)
     }
 
     var preferredColorScheme: ColorScheme? {
@@ -168,11 +195,25 @@ final class AppModel {
                     // delete records remembered by older sync bookkeeping.
                     try await mirror?.forgetBookkeeping()
                 }
-                document = arguments.contains("--fresh-demo") ? .sample : try await store.load()
+                if arguments.contains("--hosted-journal-demo") {
+                    document = .sample
+                    document.syncState = .synced
+                    var demo = HostedJournalState(phase: .active, ownerFingerprint: String(repeating: "0", count: 64))
+                    demo.epoch = "00000000-0000-4000-8000-000000000001"
+                    demo.mcpAllowed = true
+                    demo.consentRevision = 2
+                    hostedState = demo
+                } else if arguments.contains("--fresh-demo") {
+                    document = .sample
+                } else {
+                    let envelope = try await store.loadEnvelope()
+                    document = envelope.document
+                    hostedState = envelope.hosted
+                }
             }
             hasLoadedDocument = true
             if arguments.contains("--quick-log-demo") { isQuickLogPresented = true }
-            if restoringCloud, mirror != nil {
+            if restoringCloud, mirror != nil || hostedState != nil {
                 if mayBindCloud {
                     isRestoringCloud = true
                     isLoading = false
@@ -424,7 +465,7 @@ final class AppModel {
     func confirmImport() async {
         guard beginLocalCommandExclusion() else { return }
         defer { endLocalCommandExclusion() }
-        guard let importPreview else { return }
+        guard hostedState == nil || hostedState?.phase == .localAfterErasure, let importPreview else { return }
         do {
             if let legacyImport {
                 // Merge into the latest saved version and keep the iCloud ledger.
@@ -461,6 +502,25 @@ final class AppModel {
     }
 
     private func replaceLocalDocument(_ replacement: CalorieDocument) async throws {
+        guard hostedState == nil || hostedState?.phase == .localAfterErasure, !hostedBusy else { throw HostedJournalError.confirmationRequired }
+        if var state = hostedState, state.phase == .localAfterErasure {
+            await acquireLocalWrite()
+            defer { releaseLocalWrite() }
+            var next = replacement
+            next.syncState = .localOnly
+            next.lastSyncedAt = nil
+            state.records.removeAll()
+            state.recoveryDocument = nil
+            state.migration = nil
+            try await saveHosted(state, document: next)
+            hasLoadedDocument = true
+            saveError = nil
+            return
+        }
+        if let hostedFence, cloudAccessEnabled {
+            try await cloudOwner?.prepare(mayBind: mayBindCloud)
+            try await hostedFence.requireSourceWritable()
+        }
         guard !isReplacingStore else { throw CalorieMirrorError.documentNotLoaded }
         isReplacingStore = true
         invalidateSyncPasses()
@@ -476,18 +536,24 @@ final class AppModel {
         next.legacyImportedAccountIDs = document.legacyImportedAccountIDs
         next.syncState = .localOnly
         next.lastSyncedAt = nil
-        try await store.save(next)
+        try await store.replace(with: next)
         document = next
         hasLoadedDocument = true
         saveError = nil
     }
 
     func syncNow(confirmExistingJournal: Bool = false) async {
+        guard !hostedBusy else { return }
+        if hostedState != nil {
+            if isSyncing { syncRequestedAfterMutation = true; return }
+            await synchronizeHosted()
+            return
+        }
         await synchronize(confirmExistingJournal: confirmExistingJournal, withinMCPCommand: false)
     }
 
     private func synchronize(confirmExistingJournal: Bool = false, withinMCPCommand: Bool) async {
-        guard let mirror, cloudAccessEnabled, hasLoadedDocument, !isReplacingStore else { return }
+        guard hostedState == nil, !hostedBusy, let mirror, cloudAccessEnabled, hasLoadedDocument, !isReplacingStore else { return }
         guard (!mcpCommandInProgress || withinMCPCommand), !isSyncing, activeLocalMutations == 0 else {
             syncRequestedAfterMutation = true
             return
@@ -506,6 +572,20 @@ final class AppModel {
                 try await mirror.repullAll()
             }
             try await cloudOwner?.prepare(mayBind: mayBindCloud || confirmExistingJournal)
+            if let hostedFence, try await hostedFence.markerExists() {
+                let fingerprint = try await hostedFence.verifiedFingerprint()
+                guard pass.generation == storeGeneration else { return }
+                await acquireLocalWrite()
+                defer { releaseLocalWrite() }
+                guard hostedState == nil, pass.generation == storeGeneration else { return }
+                var recovery = HostedJournalState(phase: .recovering, ownerFingerprint: fingerprint)
+                recovery.recoveryDocument = document
+                try await saveHosted(recovery, document: document)
+                needsCloudConfirmation = false
+                cloudNotice = "Connect this device to your hosted journal in You."
+                invalidateSyncPasses()
+                return
+            }
             guard pass.generation == storeGeneration else { return }
             pausedForCloudOwner = false
             needsCloudConfirmation = false
@@ -591,6 +671,7 @@ final class AppModel {
                 let cloud = CalorieCloudSync(directory: store.fileURL.deletingLastPathComponent())
                 mirror = cloud.runtime
                 cloudOwner = cloud.owner
+                hostedFence = cloud.hostedFence
             }
         } else {
             invalidateSyncPasses()
@@ -634,12 +715,13 @@ final class AppModel {
 
     private func validateBoundMCPJournal(foregroundGeneration: UUID, expectedFingerprint: String? = nil) async throws {
         try Task.checkCancellation()
-        guard mcpRenewalForegroundActive, useCloudKit, cloudAccessEnabled, hasLoadedDocument,
+        guard hostedState == nil, !hostedBusy, mcpRenewalForegroundActive, useCloudKit, cloudAccessEnabled, hasLoadedDocument,
               !needsCloudConfirmation, !pausedForCloudOwner, let cloudOwner else {
             throw CalorieCloudOwner.AccessError.confirmationRequired
         }
         let generation = storeGeneration
         try await cloudOwner.prepare(mayBind: false, expectedFingerprint: expectedFingerprint)
+        try await hostedFence?.requireSourceWritable()
         try Task.checkCancellation()
         guard foregroundGeneration == mcpRenewalForegroundGeneration, generation == storeGeneration else {
             throw CancellationError()
@@ -651,7 +733,7 @@ final class AppModel {
 
     /// Only an already bound, synced, unlocked native journal may run commands.
     var isMCPExecutionJournalReady: Bool {
-        useCloudKit && cloudAccessEnabled && hasLoadedDocument && mcpRenewalForegroundActive &&
+        hostedState == nil && !hostedBusy && useCloudKit && cloudAccessEnabled && hasLoadedDocument && mcpRenewalForegroundActive &&
             !isLoading && !isRestoringCloud && !isOpeningJournal && !needsCloudConfirmation &&
             !pausedForCloudOwner && !isReplacingStore && document.syncState == .synced
     }
@@ -817,58 +899,63 @@ final class AppModel {
     /// The document's syncable set as canonical records: every entity plus a
     /// tombstone for any stamped record that left the document. Entity payloads
     /// are the existing CloudKit payloads with `recordType` injected.
-    func mirrorRecords(from supplied: CalorieDocument? = nil) async throws -> [MirrorRecord] {
+    func mirrorRecords(from supplied: CalorieDocument? = nil, includeBookkeeping: Bool = true) async throws -> [MirrorRecord] {
+        func make<Entity: Encodable>(name: String, entity: Entity, recordType: String, isDefault: Bool = false) async throws -> MirrorRecord {
+            try await makeRecord(name: name, entity: entity, recordType: recordType, isDefault: isDefault, includeBookkeeping: includeBookkeeping)
+        }
         let doc = supplied ?? document
         var records: [MirrorRecord] = []
         for food in doc.foods {
-            records.append(try await makeRecord(name: "food-\(food.id.uuidString.lowercased())", entity: food, recordType: "food"))
+            records.append(try await make(name: "food-\(food.id.uuidString.lowercased())", entity: food, recordType: "food"))
         }
         for entry in doc.foodEntries {
-            records.append(try await makeRecord(name: "entry-\(entry.id.uuidString.lowercased())", entity: entry, recordType: "foodEntry"))
+            records.append(try await make(name: "entry-\(entry.id.uuidString.lowercased())", entity: entry, recordType: "foodEntry"))
         }
         for water in doc.waterEntries {
-            records.append(try await makeRecord(name: "water-\(water.id.uuidString.lowercased())", entity: water, recordType: "waterEntry"))
+            records.append(try await make(name: "water-\(water.id.uuidString.lowercased())", entity: water, recordType: "waterEntry"))
         }
         for weight in doc.weightEntries {
-            records.append(try await makeRecord(name: "weight-\(weight.id.uuidString.lowercased())", entity: weight, recordType: "weightEntry"))
+            records.append(try await make(name: "weight-\(weight.id.uuidString.lowercased())", entity: weight, recordType: "weightEntry"))
         }
         for routine in doc.routines {
-            records.append(try await makeRecord(name: "routine-\(routine.id.uuidString.lowercased())", entity: routine, recordType: "routine"))
+            records.append(try await make(name: "routine-\(routine.id.uuidString.lowercased())", entity: routine, recordType: "routine"))
         }
         for checkIn in doc.routineCheckIns {
-            records.append(try await makeRecord(name: "checkin-\(checkIn.id.uuidString.lowercased())", entity: checkIn, recordType: "checkIn"))
+            records.append(try await make(name: "checkin-\(checkIn.id.uuidString.lowercased())", entity: checkIn, recordType: "checkIn"))
         }
         for session in doc.goalCycleSessions ?? [] {
-            records.append(try await makeRecord(name: "goalcycle-\(session.id.uuidString.lowercased())", entity: session, recordType: "goalCycle"))
+            records.append(try await make(name: "goalcycle-\(session.id.uuidString.lowercased())", entity: session, recordType: "goalCycle"))
         }
-        records.append(try await makeRecord(
+        records.append(try await make(
             name: "profile-\(CalorieMirrorNaming.profileID)",
             entity: doc.profile,
             recordType: "profile",
             isDefault: doc.profile == Profile()
         ))
-        records.append(try await makeRecord(
+        records.append(try await make(
             name: "cyclecontext-\(CalorieMirrorNaming.cycleContextID)",
             entity: doc.cycle,
             recordType: "cycleContext",
             isDefault: doc.cycle == CycleContext()
         ))
-        records.append(try await makeRecord(
+        records.append(try await make(
             name: "theme-\(CalorieMirrorNaming.themeID)",
             entity: MirrorThemePayload(theme: doc.theme),
             recordType: "theme",
             isDefault: doc.theme == .dark
         ))
         for (key, note) in doc.dailyNotes {
-            records.append(try await makeRecord(
+            records.append(try await make(
                 name: "note-\(key)",
                 entity: MirrorDailyNotePayload(date: key, text: note),
                 recordType: "dailyNote"
             ))
         }
         let live = Set(records.map(\.name))
-        for name in try await mirror?.knownRecordNames() ?? [] where !live.contains(name) {
-            records.append(MirrorRecord(name: name, modifiedAt: .now, payload: nil, appendOnly: false))
+        if includeBookkeeping {
+            for name in try await mirror?.knownRecordNames() ?? [] where !live.contains(name) {
+                records.append(MirrorRecord(name: name, modifiedAt: .now, payload: nil, appendOnly: false))
+            }
         }
         return records
     }
@@ -877,7 +964,8 @@ final class AppModel {
         name: String,
         entity: Entity,
         recordType: String,
-        isDefault: Bool = false
+        isDefault: Bool = false,
+        includeBookkeeping: Bool = true
     ) async throws -> MirrorRecord {
         let object = try JSONSerialization.jsonObject(with: Self.recordEncoder.encode(entity))
         guard var fields = object as? [String: Any] else {
@@ -885,7 +973,7 @@ final class AppModel {
         }
         fields["recordType"] = recordType
         let payload = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
-        let stamp = try await mirror?.stamp(for: name)
+        let stamp = includeBookkeeping ? try await mirror?.stamp(for: name) : nil
         // Unconfigured fields on a fresh install yield to saved iCloud settings.
         let modifiedAt: Date
         if let stamp, stamp.fingerprint == MirrorLedger.fingerprint(of: payload) {
@@ -901,7 +989,7 @@ final class AppModel {
     func commitMirrorRecords(_ records: [MirrorRecord], pass: MirrorPass? = nil) async throws {
         await acquireLocalWrite()
         defer { releaseLocalWrite() }
-        guard hasLoadedDocument else { throw CalorieMirrorError.documentNotLoaded }
+        guard hasLoadedDocument, hostedState == nil else { throw CalorieMirrorError.documentNotLoaded }
         if let pass { try await validateMirrorPassLocked(pass) }
         var next = document
         var changed = false
@@ -1004,6 +1092,7 @@ final class AppModel {
     private func validateMirrorPassLocked(_ pass: MirrorPass) async throws {
         try validatePassSnapshot(pass)
         try await cloudOwner?.prepare(mayBind: false)
+        try await hostedFence?.requireSourceWritable()
         try validatePassSnapshot(pass)
     }
 
@@ -1177,8 +1266,7 @@ final class AppModel {
         let previous = document
         var next = previous
         try await operation(&next)
-        try await store.save(next)
-        document = next
+        try await persistLocalChange(next, previous: previous)
         return previous
     }
 
@@ -1189,6 +1277,10 @@ final class AppModel {
     ) async -> Bool {
         guard beginLocalCommandExclusion() else { return false }
         defer { endLocalCommandExclusion() }
+        guard !hostedBusy, hostedState == nil || hostedState?.phase == .active || hostedState?.phase == .localAfterErasure else {
+            message = "Finish connecting the hosted journal before making changes. Your journal is preserved."
+            return false
+        }
         guard hasLoadedDocument || allowUnread else {
             message = "Your journal could not be opened. Retry opening it or restore a backup before making changes."
             return false
@@ -1201,8 +1293,7 @@ final class AppModel {
             var next = document
             try operation(&next)
             if canScheduleSync { next.syncState = .pending }
-            try await store.save(next)
-            document = next
+            try await persistLocalChange(next, previous: document)
             hasLoadedDocument = true
             succeeded = true
             saveError = nil
@@ -1214,6 +1305,590 @@ final class AppModel {
         finishLocalMutation(requestSync: shouldRequestSync)
         return succeeded
     }
+
+    // MARK: - Hosted journal
+
+    var offersHostedJournal: Bool { useCloudKit || Self.demoArguments.contains("--hosted-journal-demo") }
+
+    var canStartHostedSetup: Bool {
+        useCloudKit && cloudAccessEnabled && hasLoadedDocument && !isLoading && !isSyncing && !isSaving &&
+            !mcpCommandInProgress && !mcpImportPending && !hostedBusy && !needsCloudConfirmation && activeLocalMutations == 0 && localCommandExclusions == 0 && document.syncState == .synced
+    }
+
+    var shouldSyncHosted: Bool {
+        cloudAccessEnabled && hasLoadedDocument && mcpRenewalForegroundActive &&
+            (hostedState?.phase == .active || (hostedState?.phase == .recovering && hostedState?.epoch != nil))
+    }
+
+    var hostedMcpAllowed: Bool? { hostedState?.mcpAllowed }
+    var hostedPendingCount: Int { hostedState?.outbox.count ?? 0 }
+    var hostedHasConflict: Bool { hostedState?.outbox.first?.conflict == true }
+
+    private func saveHosted(_ state: HostedJournalState?, document next: CalorieDocument) async throws {
+        try await store.saveEnvelope(CalorieJournalEnvelope(document: next, hosted: state))
+        hostedState = state
+        document = next
+    }
+
+    private func persistLocalChange(_ candidate: CalorieDocument, previous: CalorieDocument) async throws {
+        guard var state = hostedState else {
+            try await store.save(candidate)
+            document = candidate
+            return
+        }
+        if state.phase == .localAfterErasure {
+            var next = candidate
+            next.syncState = .localOnly
+            try await saveHosted(state, document: next)
+            return
+        }
+        guard state.phase == .active, !hostedBusy else { throw HostedJournalError.confirmationRequired }
+        let before = try await canonicalHostedRecords(previous)
+        let after = try await canonicalHostedRecords(candidate)
+        var changes: [HostedJournalMutation] = []
+        for key in Set(before.keys).union(after.keys).sorted() {
+            guard before[key]?.payload != after[key]?.payload, let identity = after[key] ?? before[key] else { continue }
+            let prior = state.outbox.reversed().compactMap { batch in batch.mutations.first { $0.key == key } }.first
+            let raw = prior == nil ? state.records[key]?.record.payload : prior?.payload
+            let payload = try CalorieHostedWire.mergeNativeFields(raw: raw, before: before[key]?.payload, after: after[key]?.payload)
+            changes.append(HostedJournalMutation(kind: identity.kind, id: identity.id, payload: payload, expectedVersion: nil))
+        }
+        if !changes.isEmpty { try state.enqueue(changes) }
+        var next = candidate
+        next.syncState = hostedHasConflict ? .conflict : state.outbox.isEmpty ? candidate.syncState : .pending
+        try await saveHosted(state, document: next)
+    }
+
+    private func canonicalHostedRecords(_ source: CalorieDocument) async throws -> [String: HostedSnapshotRecord] {
+        let records = try await mirrorRecords(from: source, includeBookkeeping: false).map(CalorieHostedWire.snapshot)
+        var result: [String: HostedSnapshotRecord] = [:]
+        for record in records {
+            guard result.updateValue(record, forKey: record.key) == nil else { throw CalorieHostedCloudFence.Failure.invalidSource }
+        }
+        return result
+    }
+
+    private func applyHostedRecord(_ record: HostedJournalRecord, to next: inout CalorieDocument) throws {
+        let mirror = try CalorieHostedWire.mirror(record)
+        guard let kind = CalorieMirrorNaming.kind(of: mirror.name) else { throw HostedJournalError.invalidResponse }
+        try validateMirrorRecordIdentity(mirror, kind: kind)
+        if let payload = mirror.payload {
+            _ = try applyUpsert(kind: kind, payload: payload, to: &next)
+        } else {
+            _ = applyTombstone(kind: kind, name: mirror.name, to: &next)
+        }
+    }
+
+    private func checkHostedOwner(_ state: HostedJournalState, generation: UUID) async throws {
+        guard cloudAccessEnabled, mcpRenewalForegroundActive, generation == storeGeneration, let hostedFence,
+              try await hostedFence.verifiedFingerprint() == state.ownerFingerprint,
+              generation == storeGeneration, hostedState?.ownerFingerprint == state.ownerFingerprint else {
+            throw HostedJournalError.accountMismatch
+        }
+    }
+
+    /// The explicit local opt-in records a durable migration lock before the
+    /// marker or enrollment request. No legacy source write runs during it.
+    func connectHosted(ticket: String, confirmed: Bool) async {
+        let canConnect = hostedState.map { [HostedJournalState.Phase.preparing, .staging, .recovering, .retired].contains($0.phase) } ?? true
+        guard confirmed, canConnect, !hostedBusy, !isSyncing, !isSaving, !mcpCommandInProgress, let hostedFence,
+              activeLocalMutations == 0, localCommandExclusions == 0, (hostedState != nil || canStartHostedSetup) else { return }
+        hostedBusy = true
+        hostedNotice = nil
+        invalidateSyncPasses()
+        let generation = storeGeneration
+        defer { hostedBusy = false }
+        do {
+            let fingerprint = try await hostedFence.verifiedFingerprint()
+            if hostedState == nil {
+                var preparing = HostedJournalState(phase: .preparing, ownerFingerprint: fingerprint)
+                if try await hostedFence.markerExists(expected: fingerprint) {
+                    preparing.phase = .recovering
+                    preparing.recoveryDocument = document
+                }
+                try await saveHosted(preparing, document: document)
+            }
+            guard var state = hostedState, state.ownerFingerprint == fingerprint else { throw HostedJournalError.accountMismatch }
+            try await checkHostedOwner(state, generation: generation)
+            if state.phase == .preparing { try await hostedFence.create(expected: fingerprint) }
+            let identity = try await hostedClient.localIdentityStatus()
+            let authority: HostedJournalAuthority
+            switch identity {
+            case .notEnrolled:
+                authority = try await hostedClient.enroll(ticket: ticket, confirmed: true)
+            case .enrolled, .pendingEnrollment:
+                authority = try await hostedClient.authority()
+            case .disabled:
+                try await hostedClient.forgetRetiredEnrollment(confirmed: true)
+                authority = try await hostedClient.enroll(ticket: ticket, confirmed: true)
+            }
+            try await checkHostedOwner(state, generation: generation)
+            guard authority.isValid, authority.nativeAllowed,
+                  state.epoch == nil || state.epoch == authority.epoch else { throw HostedJournalError.accountMismatch }
+            state.epoch = authority.epoch
+            if authority.state == .active {
+                try await resumeActiveHosted(state, authority: authority)
+            } else if authority.state == .staging {
+                guard state.phase != .active && state.phase != .retired else { throw HostedJournalError.invalidResponse }
+                let recoveringWithoutSnapshot = state.phase == .recovering && state.migration == nil
+                state.phase = .staging
+                try await saveHosted(state, document: document)
+                if recoveringWithoutSnapshot {
+                    hostedNotice = "The original staged snapshot is on another device. Cancel this setup and finish iCloud sync before starting again."
+                } else {
+                    try await transferHostedSnapshot(generation: generation)
+                }
+            } else {
+                throw HostedJournalError.invalidResponse
+            }
+        } catch {
+            hostedNotice = error.localizedDescription
+        }
+        if hostedState?.phase == .active || hostedState?.phase == .recovering { Task { await syncNow() } }
+    }
+
+    private func resumeActiveHosted(_ current: HostedJournalState, authority: HostedJournalAuthority) async throws {
+        var state = current
+        state.mcpAllowed = authority.mcpAllowed
+        state.consentRevision = authority.consentRevision
+        if let migration = state.migration {
+            guard migration.nextIndex == migration.snapshot.count, migration.stagedSequence <= authority.sequence else { throw HostedJournalError.invalidResponse }
+            state.cursor = migration.stagedSequence
+            state.migration = nil
+            state.phase = .active
+        } else if state.phase != .active && state.phase != .retired {
+            state.phase = .recovering
+            state.recoveryDocument = state.recoveryDocument ?? document
+        } else {
+            state.phase = .active
+        }
+        var next = document
+        next.syncState = .pending
+        try await saveHosted(state, document: next)
+        cloudNotice = nil
+        needsCloudConfirmation = false
+        pausedForCloudOwner = false
+    }
+
+    private func prepareHostedSnapshot(_ state: HostedJournalState, generation: UUID) async throws {
+        guard let hostedFence else { throw HostedJournalError.serviceUnavailable }
+        let frozen = try await hostedFence.snapshot(expected: state.ownerFingerprint)
+        try await checkHostedOwner(state, generation: generation)
+        let local = try await mirrorRecords()
+        var records: [String: MirrorRecord] = [:]
+        for record in local { records[record.name] = record }
+        for record in frozen.records { records[record.name] = record }
+        var merged = document
+        var snapshot: [HostedSnapshotRecord] = []
+        for record in records.values {
+            guard let kind = CalorieMirrorNaming.kind(of: record.name) else { throw CalorieHostedCloudFence.Failure.invalidSource }
+            try validateMirrorRecordIdentity(record, kind: kind)
+            let wire = try CalorieHostedWire.snapshot(record)
+            if let payload = record.payload {
+                guard let object = try JSONSerialization.jsonObject(with: payload) as? [String: Any], object["recordType"] as? String == wire.kind else { throw CalorieHostedCloudFence.Failure.invalidSource }
+                _ = try applyUpsert(kind: kind, payload: payload, to: &merged)
+            } else {
+                _ = applyTombstone(kind: kind, name: record.name, to: &merged)
+            }
+            snapshot.append(wire)
+        }
+        guard snapshot.count <= 20_000, snapshot.allSatisfy({ ($0.payload?.utf8.count ?? 0) <= 100_000 }) else { throw CalorieHostedCloudFence.Failure.invalidSource }
+        var next = state
+        next.recoveryDocument = next.recoveryDocument ?? document
+        next.migration = HostedJournalMigration(sourceToken: frozen.token, snapshot: snapshot)
+        try await saveHosted(next, document: merged)
+    }
+
+    private func transferHostedSnapshot(generation: UUID) async throws {
+        guard let initial = hostedState, initial.phase == .staging, let epoch = initial.epoch else { throw HostedJournalError.invalidResponse }
+        if initial.migration == nil { try await prepareHostedSnapshot(initial, generation: generation) }
+        while var state = hostedState, var migration = state.migration, migration.nextIndex < migration.snapshot.count {
+            try await checkHostedOwner(state, generation: generation)
+            let request: CalorieHostedWire.Stage
+            if let reserved = migration.reservedStage {
+                request = try CalorieHostedWire.decode(CalorieHostedWire.Stage.self, from: reserved)
+            } else {
+                var records: [HostedSnapshotRecord] = []
+                var bytes = 0
+                for record in migration.snapshot.dropFirst(migration.nextIndex).prefix(20) {
+                    let size = record.payload?.utf8.count ?? 0
+                    if bytes + size > 500_000 { break }
+                    bytes += size
+                    records.append(record)
+                }
+                request = CalorieHostedWire.Stage(epoch: epoch, requestId: UUID().uuidString.lowercased(), records: records)
+                migration.reservedStage = try CalorieHostedWire.encode(request)
+                state.migration = migration
+                try await saveHosted(state, document: document)
+            }
+            guard request.epoch == epoch, !request.records.isEmpty, let payload = migration.reservedStage else { throw HostedJournalError.invalidPayload }
+            let response = try await hostedClient.request(.stage, payload: payload, confirmed: false)
+            let receipt = try CalorieHostedWire.decode(CalorieHostedWire.Receipt.self, from: response)
+            try await checkHostedOwner(state, generation: generation)
+            guard receipt.sequence == migration.stagedSequence + Int64(request.records.count), receipt.records.count == request.records.count else { throw HostedJournalError.invalidResponse }
+            for (index, item) in receipt.records.enumerated() {
+                let source = request.records[index]
+                guard item.key == source.key, item.payload == source.payload, item.modifiedAt == source.sourceModifiedAt, item.validVersion,
+                      state.records[item.key] == nil else { throw HostedJournalError.invalidResponse }
+                state.records[item.key] = HostedVersionedRecord(record: item, sequence: migration.stagedSequence + Int64(index) + 1)
+            }
+            migration.nextIndex += request.records.count
+            migration.stagedSequence = receipt.sequence
+            migration.reservedStage = nil
+            state.migration = migration
+            try await saveHosted(state, document: document)
+        }
+        guard let current = hostedState, let migration = current.migration, let hostedFence else { throw HostedJournalError.invalidResponse }
+        try await hostedFence.verifyUnchanged(token: migration.sourceToken, expected: current.ownerFingerprint)
+        try await checkHostedOwner(current, generation: generation)
+        let payload = try CalorieHostedWire.encode(CalorieHostedWire.Activate(epoch: epoch, count: migration.snapshot.count, digest: migration.digest))
+        let response = try await hostedClient.request(.activate, payload: payload, confirmed: true)
+        let activated = try CalorieHostedWire.decode(HostedJournalAuthority.self, from: response)
+        try await checkHostedOwner(current, generation: generation)
+        guard activated.isValid, activated.epoch == epoch, activated.state == .active, activated.nativeAllowed else { throw HostedJournalError.invalidResponse }
+        try await resumeActiveHosted(current, authority: activated)
+    }
+
+    func cancelHostedSetup(confirmed: Bool) async {
+        guard confirmed, !hostedBusy, !isSyncing, !isSaving, let state = hostedState, let epoch = state.epoch,
+              state.phase == .staging || state.phase == .preparing, let hostedFence else { return }
+        hostedBusy = true
+        defer { hostedBusy = false }
+        do {
+            let existing = try await hostedClient.authority()
+            let authority: HostedJournalAuthority
+            if existing.state == .cancelled { authority = existing }
+            else {
+                let response = try await hostedClient.request(.abort, payload: CalorieHostedWire.encode(CalorieHostedWire.Epoch(epoch: epoch)), confirmed: true)
+                authority = try CalorieHostedWire.decode(HostedJournalAuthority.self, from: response)
+            }
+            guard authority.isValid, authority.epoch == epoch, authority.state == .cancelled else { throw HostedJournalError.invalidResponse }
+            try await hostedFence.removeAfterCancellation(expected: state.ownerFingerprint)
+            var next = document
+            next.syncState = .pending
+            try await saveHosted(nil, document: next)
+            try await hostedClient.forgetRetiredEnrollment(confirmed: true)
+            hostedNotice = nil
+        } catch { hostedNotice = error.localizedDescription }
+        Task { await syncNow() }
+    }
+
+    func disconnectHostedDevice(confirmed: Bool) async {
+        guard confirmed, !hostedBusy, !isSyncing, !isSaving, var state = hostedState, let epoch = state.epoch,
+              state.phase == .active || state.phase == .retired else { return }
+        hostedBusy = true
+        defer { hostedBusy = false }
+        do {
+            // Lock this native copy before sending revocation; stale iCloud is never resumed.
+            state.phase = .retired
+            try await saveHosted(state, document: document)
+            let response = try await hostedClient.request(.revoke, payload: CalorieHostedWire.encode(CalorieHostedWire.Epoch(epoch: epoch)), confirmed: true)
+            let authority = try CalorieHostedWire.decode(HostedJournalAuthority.self, from: response)
+            guard authority.isValid, authority.epoch == epoch, !authority.nativeAllowed else { throw HostedJournalError.invalidResponse }
+            try await hostedClient.forgetRetiredEnrollment(confirmed: true)
+            hostedNotice = "This device is disconnected. Your hosted journal remains available for authorized ChatGPT access."
+        } catch { hostedNotice = error.localizedDescription }
+    }
+
+
+    func prepareHostedErasureExport() async -> (data: Data, proof: HostedJournalExportProof)? {
+        guard hostedState?.phase == .active, !hostedBusy, !isSyncing, !isSaving, hostedPendingCount == 0 else { return nil }
+        await syncNow()
+        guard let state = hostedState, state.phase == .active, !isSyncing, !isSaving, state.outbox.isEmpty else { return nil }
+        hostedBusy = true
+        defer { hostedBusy = false }
+        do {
+            let generation = storeGeneration
+            try await checkHostedOwner(state, generation: generation)
+            let authority = try await hostedClient.authority()
+            try await checkHostedOwner(state, generation: generation)
+            guard authority.isValid, authority.state == .active, authority.nativeAllowed, authority.epoch == state.epoch,
+                  authority.sequence == state.cursor else { throw HostedJournalError.server(code: "conflict", status: 409) }
+            let proof = try HostedJournalExportProof(state: state)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(CalorieJournalEnvelope(document: document, hosted: state))
+            hostedNotice = nil
+            return (data, proof)
+        } catch {
+            hostedNotice = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Erasure is authorized only after export succeeds and its exact current
+    /// snapshot proof is independently checked by the service. The reservation
+    /// survives a lost response and cannot fall back to the original source.
+    func eraseHosted(proof: HostedJournalExportProof?, confirmed: Bool) async {
+        guard confirmed, !hostedBusy, !isSyncing, !isSaving, var state = hostedState,
+              state.phase == .active || state.phase == .erasing else { return }
+        hostedBusy = true
+        defer { hostedBusy = false }
+        let generation = storeGeneration
+        do {
+            try await checkHostedOwner(state, generation: generation)
+            if state.phase == .active {
+                guard let proof, proof == (try HostedJournalExportProof(state: state)) else {
+                    throw HostedJournalError.server(code: "conflict", status: 409)
+                }
+                state.phase = .erasing
+                state.erasureProof = proof
+                state.erasureRequest = try CalorieHostedWire.encode(CalorieHostedWire.Erase(proof: proof))
+                try await saveHosted(state, document: document)
+            }
+            guard let proof = state.erasureProof, let payload = state.erasureRequest else { throw HostedJournalError.invalidPayload }
+            let status = try await hostedClient.authority()
+            let frozen: HostedJournalAuthority
+            if status.state == .frozen { frozen = status }
+            else {
+                guard status.isValid, status.epoch == proof.epoch, status.state == .active, status.nativeAllowed,
+                      status.sequence == proof.sequence else { throw HostedJournalError.server(code: "conflict", status: 409) }
+                let response = try await hostedClient.request(.erase, payload: payload, confirmed: true)
+                frozen = try CalorieHostedWire.decode(HostedJournalAuthority.self, from: response)
+            }
+            try await checkHostedOwner(state, generation: generation)
+            guard frozen.isValid, frozen.epoch == proof.epoch, frozen.sequence == proof.sequence, frozen.state == .frozen,
+                  !frozen.nativeAllowed, !frozen.mcpAllowed else { throw HostedJournalError.invalidResponse }
+            state.phase = .localAfterErasure
+            state.mcpAllowed = false
+            state.consentRevision = frozen.consentRevision
+            state.erasureRequest = nil
+            var next = document
+            next.syncState = .localOnly
+            next.lastSyncedAt = nil
+            try await saveHosted(state, document: next)
+            // The private source marker deliberately remains permanently.
+            try await hostedClient.forgetRetiredEnrollment(confirmed: true)
+            hostedNotice = "Hosted journal erased. Your exported and local copies are available."
+        } catch HostedJournalError.server(code: "conflict", status: _) {
+            // Only a positively verified active authority permits retrying
+            // with a new export. An uncertain erase stays locked and reserved.
+            if state.phase == .erasing, let status = try? await hostedClient.authority(), status.state == .active,
+               status.epoch == state.epoch, status.nativeAllowed, generation == storeGeneration {
+                state.phase = .active
+                state.erasureRequest = nil
+                state.erasureProof = nil
+                var next = document
+                next.syncState = .pending
+                try? await saveHosted(state, document: next)
+            }
+            hostedNotice = "The hosted journal changed. Sync and export the current journal again before erasing it."
+        } catch { hostedNotice = error.localizedDescription }
+    }
+
+
+    private func synchronizeHosted() async {
+        guard shouldSyncHosted, !hostedBusy, !isSyncing, !isReplacingStore, let initial = hostedState else { return }
+        isSyncing = true
+        syncRequestedAfterMutation = false
+        let generation = storeGeneration
+        defer {
+            isSyncing = false
+            if syncRequestedAfterMutation, shouldSyncHosted {
+                syncRequestedAfterMutation = false
+                Task { await syncNow() }
+            }
+        }
+        do {
+            try await checkHostedOwner(initial, generation: generation)
+            let authority = try await hostedClient.authority()
+            guard authority.isValid, authority.epoch == initial.epoch, authority.state == .active else { throw HostedJournalError.invalidResponse }
+            if !authority.nativeAllowed {
+                try await retireHostedCopy(epoch: authority.epoch, generation: generation)
+                throw HostedJournalError.nativeAccessDisabled
+            }
+            try await updateHostedConsent(authority, generation: generation)
+            try await pullHostedChanges(generation: generation)
+            for _ in 0..<20 {
+                guard try await flushHostedBatch(generation: generation) else { break }
+            }
+            try await pullHostedChanges(generation: generation)
+            hostedNotice = hostedHasConflict ? "A hosted record changed elsewhere. Review the pending edits before retrying." : nil
+        } catch {
+            guard generation == storeGeneration else { return }
+            if let epoch = initial.epoch, let identity = try? await hostedClient.localIdentityStatus(),
+               identity == .disabled || identity == .notEnrolled {
+                try? await retireHostedCopy(epoch: epoch, generation: generation)
+            }
+            hostedNotice = error.localizedDescription
+        }
+    }
+
+    private func updateHostedConsent(_ authority: HostedJournalAuthority, generation: UUID) async throws {
+        await acquireLocalWrite()
+        defer { releaseLocalWrite() }
+        guard generation == storeGeneration, var state = hostedState, state.epoch == authority.epoch else { return }
+        if state.mcpAllowed == authority.mcpAllowed && state.consentRevision == authority.consentRevision { return }
+        state.mcpAllowed = authority.mcpAllowed
+        state.consentRevision = authority.consentRevision
+        try await saveHosted(state, document: document)
+    }
+
+    func authorizeHostedMcp(confirmed: Bool) async {
+        guard confirmed, !hostedBusy, !isSaving, !isSyncing, let state = hostedState, state.phase == .active else { return }
+        hostedBusy = true
+        defer { hostedBusy = false }
+        let generation = storeGeneration
+        do {
+            try await checkHostedOwner(state, generation: generation)
+            let current = try await hostedClient.authority()
+            try await checkHostedOwner(state, generation: generation)
+            guard current.isValid, current.epoch == state.epoch, current.state == .active, current.nativeAllowed else { throw HostedJournalError.nativeAccessDisabled }
+            if current.mcpAllowed {
+                try await updateHostedConsent(current, generation: generation)
+                return
+            }
+            let request = CalorieHostedWire.AuthorizeMcp(epoch: current.epoch, consentRevision: current.consentRevision, confirm: true)
+            let data = try await hostedClient.request(.authorizeMcp, payload: CalorieHostedWire.encode(request), confirmed: true)
+            let authorized = try CalorieHostedWire.decode(HostedJournalAuthority.self, from: data)
+            try await checkHostedOwner(state, generation: generation)
+            guard authorized.isValid, authorized.epoch == current.epoch, authorized.state == .active,
+                  authorized.nativeAllowed, authorized.mcpAllowed, authorized.consentRevision == current.consentRevision + 1 else { throw HostedJournalError.invalidResponse }
+            try await updateHostedConsent(authorized, generation: generation)
+            hostedNotice = nil
+        } catch { hostedNotice = error.localizedDescription }
+    }
+
+
+    private func retireHostedCopy(epoch: String, generation: UUID) async throws {
+        await acquireLocalWrite()
+        defer { releaseLocalWrite() }
+        guard generation == storeGeneration, var state = hostedState, state.epoch == epoch else { return }
+        state.phase = .retired
+        try await saveHosted(state, document: document)
+    }
+
+    private func pullHostedChanges(generation: UUID) async throws {
+        for _ in 0..<30 {
+            guard let state = hostedState, let epoch = state.epoch, state.phase == .active || state.phase == .recovering else { return }
+            try await checkHostedOwner(state, generation: generation)
+            let request = CalorieHostedWire.Changes(epoch: epoch, cursor: state.cursor, limit: 20)
+            let data = try await hostedClient.request(.changes, payload: CalorieHostedWire.encode(request), confirmed: false)
+            let page = try CalorieHostedWire.decode(CalorieHostedWire.Page.self, from: data)
+            try await checkHostedOwner(state, generation: generation)
+            try await acceptHostedPage(page, epoch: epoch, cursor: state.cursor, generation: generation)
+            if !page.hasMore { return }
+        }
+    }
+
+    private func acceptHostedPage(_ page: CalorieHostedWire.Page, epoch: String, cursor: Int64, generation: UUID) async throws {
+        await acquireLocalWrite()
+        defer { releaseLocalWrite() }
+        guard generation == storeGeneration, var state = hostedState, state.epoch == epoch, state.cursor == cursor,
+              page.changes.count <= 20, page.nextCursor == cursor + Int64(page.changes.count),
+              !page.hasMore || !page.changes.isEmpty else { throw HostedJournalError.invalidResponse }
+        var next = document
+        for (index, change) in page.changes.enumerated() {
+            guard change.sequence == cursor + Int64(index) + 1 else { throw HostedJournalError.invalidResponse }
+            _ = try CalorieHostedWire.mirror(change.record)
+            if (state.records[change.record.key]?.sequence ?? 0) < change.sequence {
+                state.records[change.record.key] = change
+                if state.phase == .active && !state.pendingKeys.contains(change.record.key) {
+                    try applyHostedRecord(change.record, to: &next)
+                }
+            }
+        }
+        state.cursor = page.nextCursor
+        if state.phase == .recovering, !page.hasMore {
+            next = try rebuildHostedDocument(state: state)
+            state.phase = .active
+        }
+        next.syncState = state.outbox.first?.conflict == true ? .conflict : state.outbox.isEmpty && !page.hasMore ? .synced : .pending
+        if next.syncState == .synced { next.lastSyncedAt = .now }
+        try await saveHosted(state, document: next)
+    }
+
+    private func rebuildHostedDocument(state: HostedJournalState) throws -> CalorieDocument {
+        var next = CalorieDocument()
+        next.cloudAccountID = document.cloudAccountID
+        next.legacyImportedAccountIDs = document.legacyImportedAccountIDs
+        for value in state.records.values.sorted(by: { $0.sequence < $1.sequence }) {
+            try applyHostedRecord(value.record, to: &next)
+        }
+        return next
+    }
+
+    private func reserveHostedBatch(generation: UUID) async throws -> (HostedJournalState, HostedJournalBatch, Data)? {
+        await acquireLocalWrite()
+        defer { releaseLocalWrite() }
+        guard generation == storeGeneration, var state = hostedState, state.phase == .active, let epoch = state.epoch,
+              var batch = state.outbox.first, !batch.conflict, batch.dependencies.isEmpty else { return nil }
+        let payload: Data
+        if let reserved = batch.wirePayload {
+            payload = reserved
+        } else {
+            payload = try CalorieHostedWire.encode(CalorieHostedWire.Commit(epoch: epoch, requestId: batch.requestId, mutations: batch.mutations))
+            batch.wirePayload = payload
+            state.outbox[0] = batch
+            try await saveHosted(state, document: document)
+        }
+        return (state, batch, payload)
+    }
+
+    private func flushHostedBatch(generation: UUID) async throws -> Bool {
+        guard let (reservedState, batch, payload) = try await reserveHostedBatch(generation: generation) else { return false }
+        try await checkHostedOwner(reservedState, generation: generation)
+        do {
+            let data = try await hostedClient.request(.commit, payload: payload, confirmed: false)
+            let receipt = try CalorieHostedWire.decode(CalorieHostedWire.Receipt.self, from: data)
+            try await checkHostedOwner(reservedState, generation: generation)
+            await acquireLocalWrite()
+            defer { releaseLocalWrite() }
+            guard generation == storeGeneration, var current = hostedState, current.epoch == reservedState.epoch,
+                  current.outbox.first?.requestId == batch.requestId, current.outbox.first?.wirePayload == payload else { throw HostedJournalError.invalidResponse }
+            try current.acceptReceipt(records: receipt.records, sequence: receipt.sequence)
+            try await saveHosted(current, document: document)
+            return true
+        } catch HostedJournalError.server(code: "conflict", status: _) {
+            await acquireLocalWrite()
+            defer { releaseLocalWrite() }
+            guard generation == storeGeneration, var current = hostedState, current.outbox.first?.requestId == batch.requestId else { return false }
+            current.outbox[0].conflict = true
+            var next = document
+            next.syncState = .conflict
+            try await saveHosted(current, document: next)
+            return false
+        }
+    }
+
+    func resolveHostedConflict(keepLocal: Bool, confirmed: Bool) async {
+        guard confirmed, hostedHasConflict, !hostedBusy, !isSyncing else { return }
+        await synchronizeHosted()
+        await acquireLocalWrite()
+        defer { releaseLocalWrite() }
+        guard var state = hostedState, state.phase == .active, let first = state.outbox.first, first.conflict else { return }
+        do {
+            var next = document
+            if keepLocal {
+                // Only a positively rejected CAS operation may receive a new
+                // request ID and current versions after explicit user consent.
+                var replacement = first
+                replacement.requestId = UUID().uuidString.lowercased()
+                replacement.wirePayload = nil
+                replacement.conflict = false
+                for index in replacement.mutations.indices {
+                    replacement.mutations[index].expectedVersion = state.records[replacement.mutations[index].key]?.record.version
+                }
+                state.outbox[0] = replacement
+                for index in state.outbox.indices.dropFirst() {
+                    for (key, dependency) in state.outbox[index].dependencies where dependency == first.requestId {
+                        state.outbox[index].dependencies[key] = replacement.requestId
+                    }
+                }
+                next.syncState = .pending
+            } else {
+                state.recoveryDocument = state.recoveryDocument ?? document
+                state.outbox.removeAll()
+                next = try rebuildHostedDocument(state: state)
+                next.syncState = .pending
+            }
+            try await saveHosted(state, document: next)
+            hostedNotice = nil
+        } catch { hostedNotice = error.localizedDescription }
+        Task { await syncNow() }
+    }
+
 
     private func finishLocalMutation(requestSync: Bool) {
         if requestSync { syncRequestedAfterMutation = true }
@@ -1232,9 +1907,21 @@ enum CalorieMirrorError: Error {
 }
 
 enum CalorieMirrorNaming {
-    enum Kind {
+    enum Kind: String {
         case food, foodEntry, waterEntry, weightEntry, routine, checkIn
         case goalCycle, profile, cycleContext, theme, dailyNote
+        var prefix: String {
+            switch self {
+            case .foodEntry: "entry"
+            case .waterEntry: "water"
+            case .weightEntry: "weight"
+            case .checkIn: "checkin"
+            case .goalCycle: "goalcycle"
+            case .cycleContext: "cyclecontext"
+            case .dailyNote: "note"
+            default: rawValue
+            }
+        }
     }
 
     static let profileID = "00000000-0000-0000-0000-0000000000a1"
