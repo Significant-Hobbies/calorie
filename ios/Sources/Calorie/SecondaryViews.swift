@@ -450,7 +450,8 @@ struct YouView: View {
     private var showsMCPRenewalDemo: Bool {
         #if DEBUG
         ProcessInfo.processInfo.arguments.contains("--mcp-renewal-demo") ||
-            ProcessInfo.processInfo.arguments.contains("--mcp-execution-demo")
+            ProcessInfo.processInfo.arguments.contains("--mcp-execution-demo") ||
+            ProcessInfo.processInfo.arguments.contains("--hosted-journal-demo")
         #else
         false
         #endif
@@ -512,27 +513,31 @@ struct YouView: View {
                         .font(CalorieType.caption)
                         .foregroundStyle(.secondary)
                 }
-                youSection("iCloud") {
+                youSection(model.hostedState?.phase == .localAfterErasure ? "Local journal" : model.hostedState == nil ? "iCloud" : "Hosted journal sync") {
                     accountControls
                 }
-                if let mcpRenewal {
+                if model.hostedState == nil, let mcpRenewal {
                     youSection("ChatGPT access") {
                         CalorieMCPRenewalControls(controller: mcpRenewal)
                     }
                 }
-                if let mcpExecution {
+                if model.hostedState == nil, let mcpExecution {
                     youSection("ChatGPT device access") {
                         CalorieMCPExecutionControls(controller: mcpExecution)
                     }
                 }
+                if model.offersHostedJournal {
+                    youSection("Hosted journal") { CalorieHostedJournalControls() }
+                }
                 }
                 youSection("Your data") {
                     if !recoveryOnly {
-                    ShareLink(item: CalorieExportPayload(document: model.document), preview: SharePreview("Calorie journal")) {
+                    ShareLink(item: CalorieExportPayload(document: model.document, hosted: model.hostedState), preview: SharePreview("Calorie journal")) {
                         Label("export journal", systemImage: "square.and.arrow.up").accessibilityLabel("Export journal").frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(minHeight: 48)
                     }
+                    if model.hostedState == nil || model.hostedState?.phase == .localAfterErasure {
                     Button { isImporterPresented = true } label: {
                         Label("preview an import", systemImage: "doc.badge.plus").accessibilityLabel("Preview an import").frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -541,6 +546,7 @@ struct YouView: View {
                         Label("reset local journal", systemImage: "trash").accessibilityLabel("Reset local journal").frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(minHeight: 48)
+                    }
                 }
                 youSection("About") {
                     LabeledContent("Version", value: appVersion)
@@ -598,8 +604,8 @@ struct YouView: View {
                     .font(CalorieType.subheadline.weight(.semibold))
                 Spacer()
                 if model.isSyncing {
-                    ProgressView().accessibilityLabel("Syncing with iCloud")
-                } else {
+                    ProgressView().accessibilityLabel(model.hostedState == nil ? "Syncing with iCloud" : "Syncing hosted journal")
+                } else if model.hostedState == nil || model.hostedState?.phase == .active || model.hostedState?.phase == .recovering {
                     Button(model.needsCloudConfirmation ? "Set up sync" : "Sync now") {
                         if model.needsCloudConfirmation {
                             showCloudConfirmation = true
@@ -780,12 +786,14 @@ private struct ProfileEditorView: View {
 
 private struct CalorieExportPayload: Transferable {
     let document: CalorieDocument
+    let hosted: HostedJournalState?
 
     static var transferRepresentation: some TransferRepresentation {
         DataRepresentation(exportedContentType: .json) { payload in
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let hosted = payload.hosted { return try encoder.encode(CalorieJournalEnvelope(document: payload.document, hosted: hosted)) }
             return try encoder.encode(payload.document)
         }
     }
