@@ -1016,6 +1016,65 @@ describe('isolated hosted journal SQL authority', () => {
       )
     );
     expect(aborted.state).toBe('cancelled');
+
+    // A new explicit migration can reserve the retired fence only once.
+    // Simulate loss of the cross-database epoch binding after product prepare.
+    await legacy
+      .prepare(`CREATE TRIGGER synthetic_fail_epoch
+      BEFORE UPDATE OF authority_epoch ON mcp_icloud_hosted_fences
+      WHEN NEW.authority_epoch IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'synthetic lost epoch binding'); END`)
+      .run();
+    const concurrent = await Promise.all([
+      runtime.prepare(owner, { migrationId: '7'.repeat(64) }),
+      runtime.prepare(owner, { migrationId: '8'.repeat(64) }),
+    ]);
+    expect(concurrent).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ ok: false, error: expect.objectContaining({ code: 'busy' }) }),
+        expect.objectContaining({
+          ok: false,
+          error: expect.objectContaining({ code: 'unavailable' }),
+        }),
+      ])
+    );
+    const pending = await legacy
+      .prepare(
+        'SELECT migration_id, authority_epoch, hosted_retired_at FROM mcp_icloud_hosted_fences WHERE subject=?'
+      )
+      .bind(rawSubject)
+      .first<{
+        migration_id: string;
+        authority_epoch: string | null;
+        hosted_retired_at: number | null;
+      }>();
+    expect(pending?.authority_epoch).toBeNull();
+    expect(pending?.hosted_retired_at).toBeNull();
+    const stagedWithoutAck = unwrap(
+      await paused.run(owner, true, (service) => service.authority(owner))
+    );
+    expect(stagedWithoutAck.state).toBe('staging');
+    await expect(
+      legacy.prepare('DELETE FROM account WHERE accountId=?').bind(rawSubject).run()
+    ).rejects.toThrow();
+    await legacy.prepare('DROP TRIGGER synthetic_fail_epoch').run();
+    const resumed = unwrap(await runtime.prepare(owner, { migrationId: pending!.migration_id }));
+    expect(resumed).toEqual(stagedWithoutAck);
+    expect(await runtime.prepare(owner, { migrationId: '6'.repeat(64) })).toMatchObject({
+      ok: false,
+      error: { code: 'busy' },
+    });
+    expect(
+      unwrap(
+        await paused.terminal(owner, (service) =>
+          service.abort(owner, {
+            epoch: resumed.epoch,
+            nativeRevision: resumed.nativeRevision,
+          })
+        )
+      ).state
+    ).toBe('cancelled');
+
     expect(
       (await legacy.prepare('DELETE FROM account WHERE accountId=?').bind(rawSubject).run()).meta
         .changes
