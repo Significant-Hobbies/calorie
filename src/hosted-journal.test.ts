@@ -6,6 +6,7 @@ import { HostedJournalRuntime } from './worker/hosted-journal/runtime';
 import type { HostedPrincipal, HostedRecord, StageInput } from './worker/hosted-journal/contract';
 import { JournalCipher, snapshotDigest } from './worker/hosted-journal/crypto';
 import { HostedJournalRpc } from './worker/hosted-journal/index';
+import { scanRecords } from './worker/hosted-journal/records';
 
 const issuer = 'https://fleet-test.us.auth0.com/';
 const audience = 'https://mcp.significanthobbies.com/calorie/mcp';
@@ -866,7 +867,33 @@ describe('isolated hosted journal SQL authority', () => {
     });
   }, 30_000);
 
-  it('reads a single day and paginated history from a journal beyond the former full-scan count and byte cap', async () => {
+  it('streams past the old 6,000-row cap without retaining previous pages', async () => {
+    const count = 6020;
+    let cursor = 0;
+    const store = {
+      scanPage(_owner: unknown, after: { kind: string; id: string }) {
+        expect(after.id).toBe(cursor ? String(cursor).padStart(5, '0') : '');
+        const page = Array.from({ length: Math.min(200, count - cursor) }, (_, index) => ({
+          kind: 'waterEntry',
+          id: String(cursor + index + 1).padStart(5, '0'),
+          version: 'synthetic',
+          modifiedAt: 1,
+          payload: JSON.stringify({ timestamp: stamp, millilitres: 50 }),
+        }));
+        cursor += page.length;
+        return page;
+      },
+    };
+    const context = { store, owner: {} } as unknown as Parameters<typeof scanRecords>[0];
+    let seen = 0;
+    for await (const record of scanRecords(context, ['waterEntry'])) {
+      seen += 1;
+      expect(record.id).toBe(String(seen).padStart(5, '0'));
+    }
+    expect(seen).toBe(count);
+  });
+
+  it('reads a single day and paginated history from a journal beyond the former full-scan byte cap', async () => {
     const owner = {
       ...principal,
       subject: 'google-oauth2|large-journal',
@@ -874,14 +901,14 @@ describe('isolated hosted journal SQL authority', () => {
     };
     const authority = await qualify(owner, '6'.repeat(64));
     const start = performance.now();
-    const total = 6020;
+    const total = 100;
     // Bulk seed the real encrypted ledger projection/change feed for this read-scale
     // test. The native and MCP write APIs are exercised by the separate CAS tests.
     const ownerId = await ownerKey('calorie', owner);
     let rawBytes = 0;
-    for (let offset = 0; offset < total; offset += 100) {
+    for (let offset = 0; offset < total; offset += 10) {
       const rows = await Promise.all(
-        Array.from({ length: Math.min(100, total - offset) }, async (_, index) => {
+        Array.from({ length: Math.min(10, total - offset) }, async (_, index) => {
           const id = crypto.randomUUID(),
             version = crypto.randomUUID();
           const modifiedAt = Date.parse(stamp),
@@ -891,7 +918,7 @@ describe('isolated hosted journal SQL authority', () => {
             recordType: 'waterEntry',
             timestamp: `2026-10-${String(((offset + index) % 30) + 1).padStart(2, '0')}T00:00:00Z`,
             millilitres: 50,
-            futureNativeField: 'x'.repeat(1400),
+            futureNativeField: 'x'.repeat(90000),
           });
           rawBytes += new TextEncoder().encode(payload).length;
           const context = [
@@ -972,7 +999,7 @@ describe('isolated hosted journal SQL authority', () => {
       },
     });
     console.log(
-      `Large synthetic hosted ledger: ${total} additional records, seed ${Math.round(readStart - start)}ms, daily ${Math.round(dailyMs)}ms, history ${Math.round(performance.now() - historyStart)}ms.`
+      `Large synthetic hosted ledger: ${total} additional encrypted records / ${rawBytes} raw bytes, seed ${Math.round(readStart - start)}ms, daily ${Math.round(dailyMs)}ms, history ${Math.round(performance.now() - historyStart)}ms.`
     );
   }, 120_000);
 
