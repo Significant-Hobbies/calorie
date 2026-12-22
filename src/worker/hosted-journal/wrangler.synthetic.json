@@ -1,0 +1,5 @@
+{
+  "name": "calorie-hosted-journal-synthetic-only",
+  "compatibility_date": "2026-12-01",
+  "d1_databases": [{ "binding": "HOSTED_TEST_DB", "database_name": "synthetic-only", "database_id": "00000000-0000-0000-0000-000000000001" }]
+}
