@@ -1,0 +1,787 @@
+import { readFile } from 'node:fs/promises';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { getPlatformProxy } from 'wrangler';
+import type { HostedPrincipal, HostedRecord, StageInput } from './worker/hosted-journal/contract';
+import { JournalCipher, snapshotDigest } from './worker/hosted-journal/crypto';
+import { HostedJournalRpc } from './worker/hosted-journal/index';
+
+const issuer = 'https://fleet-test.us.auth0.com/';
+const audience = 'https://mcp.significanthobbies.com/calorie/mcp';
+const environment = { AUTH0_ISSUER: issuer, AUTH0_MCP_AUDIENCE: audience };
+const subject = 'google-oauth2|synthetic-owner';
+const principal = { issuer, subject, appleOwnerFingerprint: 'a'.repeat(64) };
+const foodId = '00000000-0000-4000-8000-000000000001';
+const entryId = '00000000-0000-4000-8000-000000000002';
+const stamp = '2026-11-01T05:30:00Z';
+const nutrition = { calories: 100, protein: 4, carbohydrates: 20, fat: 1, fibre: 2 };
+const food = {
+  name: 'Synthetic private apple',
+  servingName: 'piece',
+  nutrients: nutrition,
+  isFavorite: false,
+  isArchived: false,
+  isCustom: true,
+};
+const fixture = [
+  { kind: 'food', id: foodId, data: { ...food, futureNativeField: 'preserve this' } },
+  {
+    kind: 'foodEntry',
+    id: entryId,
+    data: {
+      foodID: foodId.toUpperCase(),
+      foodName: food.name,
+      meal: 'Breakfast',
+      timestamp: stamp,
+      servings: 1,
+      nutrients: nutrition,
+    },
+  },
+  {
+    kind: 'waterEntry',
+    id: '00000000-0000-4000-8000-000000000003',
+    data: { timestamp: stamp, millilitres: 200 },
+  },
+  {
+    kind: 'weightEntry',
+    id: '00000000-0000-4000-8000-000000000004',
+    data: { date: stamp, kilograms: 65 },
+  },
+  {
+    kind: 'routine',
+    id: '00000000-0000-4000-8000-000000000005',
+    data: { name: 'Synthetic reminder', period: 'Morning', isArchived: false },
+  },
+  {
+    kind: 'checkIn',
+    id: '00000000-0000-4000-8000-000000000006',
+    data: { routineID: '00000000-0000-4000-8000-000000000005', date: stamp },
+  },
+  {
+    kind: 'goalCycle',
+    id: '00000000-0000-4000-8000-000000000007',
+    data: {
+      kind: 'cut',
+      goal: 'Synthetic goal',
+      startOn: '2026-11-01',
+      createdAt: stamp,
+      updatedAt: stamp,
+    },
+  },
+  {
+    kind: 'profile',
+    id: '00000000-0000-0000-0000-0000000000a1',
+    data: {
+      name: 'Synthetic profile',
+      goal: 'Maintain',
+      activity: 'Moderate',
+      waterTargetMillilitres: 2500,
+    },
+  },
+  {
+    kind: 'cycleContext',
+    id: '00000000-0000-0000-0000-0000000000a2',
+    data: { enabled: true, typicalCycleDays: 28, latestPeriodStart: stamp },
+  },
+  { kind: 'theme', id: '00000000-0000-0000-0000-0000000000a3', data: { theme: 'Dark' } },
+  {
+    kind: 'dailyNote',
+    id: '2026-11-01',
+    data: { date: '2026-11-01', text: 'Synthetic sensitive daily note' },
+  },
+] as const;
+
+function snapshot(): StageInput['records'] {
+  return fixture.map(({ kind, id, data }) => ({
+    kind,
+    id,
+    sourceModifiedAt: -62_135_596_800_000,
+    payload: JSON.stringify({
+      ...data,
+      recordType: kind,
+      ...(['profile', 'cycleContext', 'theme', 'dailyNote'].includes(kind)
+        ? {}
+        : { id: id.toUpperCase() }),
+    }),
+  }));
+}
+
+function unwrap<T>(
+  response: { ok: true; data: T } | { ok: false; error: { code: string; message: string } }
+): T {
+  if (!response.ok) throw new Error(`${response.error.code}: ${response.error.message}`);
+  return response.data;
+}
+
+let platform: Awaited<ReturnType<typeof getPlatformProxy<{ HOSTED_TEST_DB: D1Database }>>>;
+let db: D1Database;
+let rpc: HostedJournalRpc;
+let pair: CryptoKeyPair;
+let keys: Parameters<typeof import('./server/auth0-mcp').verifyCalorieAuth0Grant>[2];
+const migrationId = '1'.repeat(64);
+let writeAuthorization: string;
+let active: Awaited<ReturnType<typeof qualify>>;
+
+function base64(value: string | ArrayBuffer) {
+  const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : new Uint8Array(value);
+  return btoa(String.fromCharCode(...bytes))
+    .replaceAll('+', '-')
+    .replaceAll('/', '_')
+    .replaceAll('=', '');
+}
+async function bearer(scope: string, sub = subject, permissions?: string[]) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64(JSON.stringify({ alg: 'RS256', kid: 'synthetic' }));
+  const payload = base64(
+    JSON.stringify({
+      iss: issuer,
+      aud: audience,
+      sub,
+      iat: now,
+      exp: now + 300,
+      scope,
+      permissions,
+    })
+  );
+  const input = `${header}.${payload}`;
+  const signature = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    pair.privateKey,
+    new TextEncoder().encode(input)
+  );
+  return `Bearer ${input}.${base64(signature)}`;
+}
+
+async function qualify(owner: HostedPrincipal, migration = migrationId) {
+  const authority = unwrap(await rpc.prepare(owner, { migrationId: migration }));
+  const request = {
+    epoch: authority.epoch,
+    nativeRevision: authority.nativeRevision,
+    requestId: crypto.randomUUID(),
+    records: snapshot(),
+  };
+  const staged = unwrap(await rpc.stage(owner, request));
+  const replay = unwrap(await rpc.stage(owner, request));
+  const digest = await snapshotDigest(staged.records);
+  const badManifest = await rpc.activate(owner, {
+    epoch: authority.epoch,
+    nativeRevision: authority.nativeRevision,
+    count: request.records.length,
+    digest: '0'.repeat(64),
+  });
+  return {
+    ...unwrap(
+      await rpc.activate(owner, {
+        epoch: authority.epoch,
+        nativeRevision: authority.nativeRevision,
+        count: request.records.length,
+        digest,
+      })
+    ),
+    staged,
+    replay,
+    badManifest,
+  };
+}
+
+async function tool(name: string, args: unknown, authorization = writeAuthorization) {
+  return rpc.tool(principal, {
+    authorization,
+    epoch: active.epoch,
+    consentRevision: active.consentRevision,
+    tool: name,
+    args,
+  });
+}
+
+function publicRecord(response: Awaited<ReturnType<typeof tool>>) {
+  return unwrap(response) as {
+    kind: string;
+    id: string;
+    version: string;
+    modifiedAt: number;
+    data: Record<string, unknown> | null;
+  };
+}
+
+beforeAll(async () => {
+  platform = await getPlatformProxy({
+    configPath: 'src/worker/hosted-journal/wrangler.synthetic.json',
+    persist: false,
+    envFiles: [],
+    remoteBindings: false,
+  });
+  db = platform.env.HOSTED_TEST_DB;
+  const schema = await readFile(
+    new URL('./worker/hosted-journal/schema.sql', import.meta.url),
+    'utf8'
+  );
+  await db.batch(
+    schema
+      .split(';')
+      .filter((statement) => statement.trim())
+      .map((statement) => db.prepare(statement))
+  );
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, [
+    'encrypt',
+    'decrypt',
+  ]);
+  pair = (await crypto.subtle.generateKey(
+    {
+      name: 'RSASSA-PKCS1-v1_5',
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: 'SHA-256',
+    },
+    true,
+    ['sign', 'verify']
+  )) as CryptoKeyPair;
+  const jwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  keys = [{ ...jwk, kty: 'RSA', alg: 'RS256', kid: 'synthetic' }];
+  rpc = new HostedJournalRpc(
+    db,
+    new JournalCipher('test-key', new Map([['test-key', key]])),
+    environment,
+    keys
+  );
+  writeAuthorization = await bearer('calorie.read calorie.write');
+  active = await qualify(principal);
+}, 30_000);
+afterAll(async () => {
+  await platform?.dispose();
+});
+
+describe('isolated hosted journal SQL authority', () => {
+  it('stages all native domains losslessly and returns an owner-scoped monotonic feed', async () => {
+    expect(active).toMatchObject({
+      state: 'active',
+      mcpAllowed: true,
+      nativeAllowed: true,
+      sequence: fixture.length,
+    });
+    const page = unwrap(
+      await rpc.changes(principal, {
+        epoch: active.epoch,
+        nativeRevision: active.nativeRevision,
+        cursor: 0,
+        limit: 5,
+      })
+    );
+    expect(active.replay).toEqual(active.staged);
+    expect(active.badManifest).toMatchObject({ ok: false, error: { code: 'conflict' } });
+    expect(page.changes.map((change) => change.sequence)).toEqual(
+      fixture.map((_record, index) => index + 1)
+    );
+    expect(page.hasMore).toBe(false);
+    expect(
+      await rpc.changes(principal, {
+        epoch: active.epoch,
+        nativeRevision: active.nativeRevision,
+        cursor: 5,
+        limit: 1,
+      })
+    ).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    const remainder = unwrap(
+      await rpc.changes(principal, {
+        epoch: active.epoch,
+        nativeRevision: active.nativeRevision,
+        cursor: page.nextCursor,
+        limit: 20,
+      })
+    );
+    expect(remainder.hasMore).toBe(false);
+    expect([...page.changes, ...remainder.changes].map(({ record }) => record.payload)).toEqual(
+      snapshot().map((record) => record.payload)
+    );
+    expect(await rpc.authority({ ...principal, subject: 'google-oauth2|other' })).toMatchObject({
+      ok: false,
+      error: { code: 'not_found' },
+    });
+    expect(
+      await rpc.prepare(
+        { ...principal, subject: 'google-oauth2|other' },
+        { migrationId: '2'.repeat(64) }
+      )
+    ).toMatchObject({ ok: false });
+    // Neither sensitive payloads nor request contents appear in any database column.
+    for (const table of ['hosted_records', 'hosted_changes', 'hosted_receipts']) {
+      const rows = JSON.stringify((await db.prepare(`SELECT * FROM ${table}`).all()).results);
+      expect(rows).not.toContain('Synthetic sensitive daily note');
+      expect(rows).not.toContain('Synthetic private apple');
+      expect(rows).not.toContain('preserve this');
+    }
+  });
+
+  it('uses delegated scope, exact subject, confirmation and active authority for every tool', async () => {
+    const id = crypto.randomUUID();
+    const readAuthorization = await bearer('calorie.read', subject, [
+      'calorie.read',
+      'calorie.write',
+    ]);
+    expect(
+      await tool('get_journal_record', { kind: 'food', id: foodId }, readAuthorization)
+    ).toMatchObject({ ok: true, state: 'read' });
+    expect(
+      await tool(
+        'create_journal_record',
+        { kind: 'food', id, data: food, confirm: true },
+        readAuthorization
+      )
+    ).toMatchObject({ ok: false, error: { code: 'insufficient_scope' } });
+    expect(
+      await tool(
+        'get_journal_record',
+        { kind: 'food', id: foodId },
+        await bearer('calorie.read calorie.write', 'google-oauth2|other')
+      )
+    ).toMatchObject({ ok: false });
+    expect(
+      await tool('create_journal_record', { kind: 'food', id, data: food, confirm: false })
+    ).toMatchObject({ ok: false, error: { code: 'invalid_input' } });
+    expect(
+      await rpc.tool(principal, {
+        authorization: writeAuthorization,
+        epoch: active.epoch,
+        consentRevision: active.consentRevision - 1,
+        tool: 'get_journal_record',
+        args: { kind: 'food', id: foodId },
+      })
+    ).toMatchObject({ ok: false, error: { code: 'consent_changed' } });
+  });
+
+  it('commits saved-food logging with last-used atomically, stable receipt replay and CAS tombstones', async () => {
+    const id = crypto.randomUUID();
+    const create = { kind: 'food', id, data: food, confirm: true };
+    const saved = publicRecord(await tool('create_journal_record', create));
+    expect(publicRecord(await tool('create_journal_record', create))).toEqual(saved);
+    expect(
+      await tool('create_journal_record', { ...create, data: { ...food, name: 'Other' } })
+    ).toMatchObject({ ok: false, error: { code: 'conflict' } });
+    const entry = crypto.randomUUID();
+    const log = {
+      id: entry,
+      foodId: id,
+      meal: 'Lunch',
+      servings: 2.5,
+      timestamp: stamp,
+      confirm: true,
+    };
+    const beforeLog = unwrap(await rpc.authority(principal)).sequence;
+    const logged = publicRecord(await tool('log_saved_food', log));
+    const atomicPage = unwrap(
+      await rpc.changes(principal, {
+        epoch: active.epoch,
+        nativeRevision: active.nativeRevision,
+        cursor: beforeLog,
+        limit: 1,
+      })
+    );
+    expect(atomicPage.changes.map(({ record }) => record.id)).toEqual([entry, id]);
+    expect(atomicPage.nextCursor).toBe(beforeLog + 2);
+    expect(logged.data?.nutrients).toMatchObject({ calories: 250, protein: 10, fibre: 5 });
+    expect(publicRecord(await tool('log_saved_food', log))).toEqual(logged);
+    expect(await tool('log_saved_food', { ...log, servings: 3 })).toMatchObject({
+      ok: false,
+      error: { code: 'conflict' },
+    });
+    const used = publicRecord(await tool('get_journal_record', { kind: 'food', id }));
+    expect(used.version).not.toBe(saved.version);
+    expect(used.data?.lastUsedAt).toBe(stamp);
+    const patch = {
+      kind: 'foodEntry',
+      id: entry,
+      expectedVersion: logged.version,
+      data: { servings: 3 },
+      confirm: true,
+    };
+    const updated = publicRecord(await tool('update_journal_record', patch));
+    expect(updated.data?.nutrients).toMatchObject({ calories: 300, protein: 12 });
+    expect(publicRecord(await tool('update_journal_record', patch))).toEqual(updated);
+    expect(await tool('update_journal_record', { ...patch, data: { servings: 4 } })).toMatchObject({
+      ok: false,
+      error: { code: 'conflict' },
+    });
+    const remove = {
+      kind: 'foodEntry',
+      id: entry,
+      expectedVersion: updated.version,
+      confirm: true,
+    };
+    const tombstone = publicRecord(await tool('delete_journal_record', remove));
+    expect(tombstone.data).toBeNull();
+    expect(publicRecord(await tool('delete_journal_record', remove))).toEqual(tombstone);
+    expect(
+      publicRecord(await tool('get_journal_record', { kind: 'foodEntry', id: entry }))
+    ).toEqual(tombstone);
+    expect(
+      publicRecord(
+        await tool('delete_journal_record', {
+          kind: 'food',
+          id,
+          expectedVersion: used.version,
+          confirm: true,
+        })
+      ).data
+    ).toBeNull();
+  });
+
+  it('rolls back both records and request receipt if the second atomic log change fails', async () => {
+    const id = crypto.randomUUID();
+    const request = { id, foodId, meal: 'Snack', servings: 2, timestamp: stamp, confirm: true };
+    const before = publicRecord(await tool('get_journal_record', { kind: 'food', id: foodId }));
+    await db
+      .prepare(
+        "CREATE TRIGGER reject_synthetic_food_change BEFORE INSERT ON hosted_changes WHEN NEW.kind = 'food' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END"
+      )
+      .run();
+    try {
+      expect(await tool('log_saved_food', request)).toMatchObject({
+        ok: false,
+        state: 'indeterminate',
+      });
+      expect(await tool('get_journal_record', { kind: 'foodEntry', id })).toMatchObject({
+        ok: false,
+        error: { code: 'not_found' },
+      });
+      expect(publicRecord(await tool('get_journal_record', { kind: 'food', id: foodId }))).toEqual(
+        before
+      );
+    } finally {
+      await db.prepare('DROP TRIGGER reject_synthetic_food_change').run();
+    }
+    const created = publicRecord(await tool('log_saved_food', request));
+    expect(publicRecord(await tool('log_saved_food', request))).toEqual(created);
+  });
+
+  it('supports typed existing journal domains and bounded derived read surfaces', async () => {
+    for (const { kind, id, data } of fixture) {
+      const record = publicRecord(await tool('get_journal_record', { kind, id }));
+      expect(record.data).toMatchObject(
+        Object.fromEntries(
+          Object.entries(data).filter(
+            ([key]) =>
+              !['futureNativeField', 'date'].includes(key) ||
+              kind === 'weightEntry' ||
+              kind === 'checkIn'
+          )
+        )
+      );
+      expect(await tool('get_journal_record_schema', { kind })).toMatchObject({ ok: true });
+      const list = unwrap(await tool('list_journal_records', { kind, limit: 20 })) as {
+        items: { id: string }[];
+      };
+      expect(list.items.some((item) => item.id === id)).toBe(true);
+      if (['food', 'foodEntry'].includes(kind)) continue;
+      const patch = Object.fromEntries(
+        Object.entries(data).filter(([key]) => key !== 'date' || kind !== 'dailyNote')
+      );
+      const updated = publicRecord(
+        await tool('update_journal_record', {
+          kind,
+          id,
+          data: patch,
+          expectedVersion: record.version,
+          confirm: true,
+        })
+      );
+      expect(updated.version).not.toBe(record.version);
+      if (['profile', 'cycleContext', 'theme'].includes(kind)) {
+        expect(
+          await tool('delete_journal_record', {
+            kind,
+            id,
+            expectedVersion: updated.version,
+            confirm: true,
+          })
+        ).toMatchObject({ ok: false });
+      } else {
+        // Exercise stable create/update/delete on a new record without destroying fixture source data.
+        const newId = kind === 'dailyNote' ? '2026-11-02' : crypto.randomUUID();
+        const created = publicRecord(
+          await tool('create_journal_record', { kind, id: newId, data: patch, confirm: true })
+        );
+        expect(
+          publicRecord(
+            await tool('delete_journal_record', {
+              kind,
+              id: newId,
+              expectedVersion: created.version,
+              confirm: true,
+            })
+          ).data
+        ).toBeNull();
+      }
+    }
+    expect(await tool('search_saved_foods', { q: 'Synthetic private apple' })).toMatchObject({
+      ok: true,
+      data: { total: 1, source: 'hosted-journal' },
+    });
+    expect(
+      await tool('get_daily_nutrition', { date: '2026-11-01', timezone: 'UTC' })
+    ).toMatchObject({
+      ok: true,
+      data: { totals: { calories: 300, waterMl: 200 }, source: 'hosted-journal' },
+    });
+    expect(
+      await tool('get_nutrition_history', {
+        start: '2026-11-01',
+        end: '2026-11-02',
+        timezone: 'UTC',
+      })
+    ).toMatchObject({ ok: true, data: { total: 2 } });
+    expect(await tool('list_goal_cycles', {})).toMatchObject({ ok: true, data: { total: 1 } });
+  });
+
+  it('keeps native CAS batches atomic, preserves exact payload and handles concurrent writers', async () => {
+    const current = publicRecord(await tool('get_journal_record', { kind: 'food', id: foodId }));
+    const payload = JSON.stringify({
+      ...current.data,
+      id: foodId.toUpperCase(),
+      recordType: 'food',
+      futureNativeField: 'retain native extra',
+      nutrients: { ...nutrition, futurePrivateValue: 'retain nested extra' },
+    });
+    const base = { epoch: active.epoch, nativeRevision: active.nativeRevision };
+    const bad = {
+      ...base,
+      requestId: crypto.randomUUID(),
+      mutations: [
+        { kind: 'food' as const, id: foodId, payload, expectedVersion: current.version },
+        {
+          kind: 'foodEntry' as const,
+          id: entryId,
+          payload: null,
+          expectedVersion: crypto.randomUUID(),
+        },
+      ],
+    };
+    expect(await rpc.nativeCommit(principal, bad)).toMatchObject({
+      ok: false,
+      error: { code: 'conflict' },
+    });
+    expect(
+      publicRecord(await tool('get_journal_record', { kind: 'food', id: foodId })).version
+    ).toBe(current.version);
+    const one = { ...base, requestId: crypto.randomUUID(), mutations: [bad.mutations[0]] };
+    const two = { ...one, requestId: crypto.randomUUID() };
+    const results = await Promise.all([
+      rpc.nativeCommit(principal, one),
+      rpc.nativeCommit(principal, two),
+    ]);
+    expect(results.filter((response) => response.ok)).toHaveLength(1);
+    const successful = results[0].ok ? one : two;
+    const receipt = unwrap(results.find((response) => response.ok)!);
+    expect(receipt.records[0].payload).toBe(payload);
+    expect(unwrap(await rpc.nativeCommit(principal, successful))).toEqual(receipt);
+    expect(
+      await rpc.nativeCommit(principal, {
+        ...successful,
+        mutations: [{ ...bad.mutations[0], payload: null }],
+      })
+    ).toMatchObject({ ok: false, error: { code: 'conflict' } });
+    const edited = publicRecord(
+      await tool('update_journal_record', {
+        kind: 'food',
+        id: foodId,
+        expectedVersion: receipt.records[0].version,
+        data: { name: 'Synthetic renamed' },
+        confirm: true,
+      })
+    );
+    expect(edited.data?.nutrients).toEqual(nutrition);
+    expect(edited.data).not.toHaveProperty('futureNativeField');
+    const feed = unwrap(
+      await rpc.changes(principal, { ...base, cursor: receipt.sequence, limit: 20 })
+    );
+    expect(JSON.parse(feed.changes[0].record.payload!)).toMatchObject({
+      futureNativeField: 'retain native extra',
+      nutrients: { futurePrivateValue: 'retain nested extra' },
+    });
+  });
+
+  it('recovers a lost native key during staging without altering the snapshot or granting MCP', async () => {
+    const other = {
+      ...principal,
+      subject: 'google-oauth2|staged-recovery',
+      appleOwnerFingerprint: 'c'.repeat(64),
+    };
+    const initial = unwrap(await rpc.prepare(other, { migrationId }));
+    const request = {
+      epoch: initial.epoch,
+      nativeRevision: initial.nativeRevision,
+      requestId: crypto.randomUUID(),
+      records: snapshot(),
+    };
+    const staged = unwrap(await rpc.stage(other, request));
+    const revision = unwrap(
+      await rpc.reauthorizeNative(other, {
+        epoch: initial.epoch,
+        expectedNativeRevision: initial.nativeRevision,
+        recoveryId: '5'.repeat(64),
+      })
+    );
+    expect(revision).toMatchObject({
+      epoch: initial.epoch,
+      state: 'staging',
+      nativeRevision: initial.nativeRevision + 1,
+      mcpAllowed: false,
+      sequence: staged.sequence,
+    });
+    expect(await rpc.stage(other, request)).toMatchObject({
+      ok: false,
+      error: { code: 'consent_changed' },
+    });
+    expect(
+      unwrap(await rpc.stage(other, { ...request, nativeRevision: revision.nativeRevision }))
+    ).toEqual(staged);
+    expect(
+      unwrap(
+        await rpc.activate(other, {
+          epoch: initial.epoch,
+          nativeRevision: revision.nativeRevision,
+          count: staged.records.length,
+          digest: await snapshotDigest(staged.records),
+        })
+      ).state
+    ).toBe('active');
+  });
+
+  it('keeps unrelated grants independent during concurrent commits and rejects stale revoke retries', async () => {
+    const other = {
+      ...principal,
+      subject: 'google-oauth2|cross-grant',
+      appleOwnerFingerprint: 'd'.repeat(64),
+    };
+    const current = await qualify(other);
+    const authorization = await bearer('calorie.read calorie.write', other.subject);
+    const newId = crypto.randomUUID();
+    const revoke = { epoch: current.epoch, nativeRevision: current.nativeRevision };
+    const write = {
+      authorization,
+      epoch: current.epoch,
+      consentRevision: current.consentRevision,
+      tool: 'create_journal_record',
+      args: { kind: 'food', id: newId, data: food, confirm: true },
+    };
+    const [writeResult, revokeResult] = await Promise.all([
+      rpc.tool(other, write),
+      rpc.revokeNative(other, revoke),
+    ]);
+    expect(writeResult).toMatchObject({ ok: true, state: 'applied' });
+    const revoked = revokeResult.ok
+      ? revokeResult.data
+      : unwrap(await rpc.revokeNative(other, revoke));
+    expect(revoked.nativeAllowed).toBe(false);
+    expect(
+      await rpc.revokeNative(other, { ...revoke, nativeRevision: revoke.nativeRevision - 1 })
+    ).toMatchObject({ ok: false });
+    const recovered = unwrap(
+      await rpc.reauthorizeNative(other, {
+        epoch: current.epoch,
+        expectedNativeRevision: revoked.nativeRevision,
+        recoveryId: '6'.repeat(64),
+      })
+    );
+    const commitId = crypto.randomUUID();
+    const nativeCommit = {
+      epoch: current.epoch,
+      nativeRevision: recovered.nativeRevision,
+      requestId: crypto.randomUUID(),
+      mutations: [
+        {
+          kind: 'waterEntry' as const,
+          id: commitId,
+          expectedVersion: null,
+          payload: JSON.stringify({
+            id: commitId.toUpperCase(),
+            recordType: 'waterEntry',
+            timestamp: stamp,
+            millilitres: 100,
+          }),
+        },
+      ],
+    };
+    const mcpRevoke = {
+      authorization,
+      epoch: current.epoch,
+      consentRevision: current.consentRevision,
+    };
+    const [commitResult, mcpResult] = await Promise.all([
+      rpc.nativeCommit(other, nativeCommit),
+      rpc.revokeMcp(other, mcpRevoke),
+    ]);
+    expect(commitResult).toMatchObject({ ok: true });
+    const mcp = mcpResult.ok ? mcpResult.data : unwrap(await rpc.revokeMcp(other, mcpRevoke));
+    expect(mcp.mcpAllowed).toBe(false);
+    expect(
+      await rpc.revokeMcp(other, { ...mcpRevoke, consentRevision: mcpRevoke.consentRevision - 1 })
+    ).toMatchObject({ ok: false, error: { code: 'consent_changed' } });
+  });
+
+  it('fences aborted migrations and revocations while allowing explicit grant recovery', async () => {
+    const other = {
+      ...principal,
+      subject: 'google-oauth2|second-synthetic-owner',
+      appleOwnerFingerprint: 'b'.repeat(64),
+    };
+    const staging = unwrap(await rpc.prepare(other, { migrationId }));
+    const cancelled = unwrap(
+      await rpc.abort(other, { epoch: staging.epoch, nativeRevision: staging.nativeRevision })
+    );
+    expect(cancelled.state).toBe('cancelled');
+    expect(unwrap(await rpc.prepare(other, { migrationId }))).toEqual(cancelled);
+    const activated = await qualify(other, '3'.repeat(64));
+    expect(activated.epoch).not.toBe(staging.epoch);
+    expect(await rpc.prepare(other, { migrationId })).toMatchObject({
+      ok: false,
+      error: { code: 'conflict' },
+    });
+    const revoked = unwrap(
+      await rpc.revokeNative(principal, {
+        epoch: active.epoch,
+        nativeRevision: active.nativeRevision,
+      })
+    );
+    expect(revoked.nativeAllowed).toBe(false);
+    expect(revoked.mcpAllowed).toBe(true);
+    expect(
+      await rpc.changes(principal, {
+        epoch: active.epoch,
+        nativeRevision: active.nativeRevision,
+        cursor: 0,
+        limit: 1,
+      })
+    ).toMatchObject({ ok: false, error: { code: 'consent_changed' } });
+    expect(await tool('get_journal_record', { kind: 'food', id: foodId })).toMatchObject({
+      ok: true,
+    });
+    const recovery = {
+      epoch: active.epoch,
+      expectedNativeRevision: revoked.nativeRevision,
+      recoveryId: '4'.repeat(64),
+    };
+    const recovered = unwrap(await rpc.reauthorizeNative(principal, recovery));
+    expect(recovered.nativeRevision).toBe(revoked.nativeRevision + 1);
+    expect(unwrap(await rpc.reauthorizeNative(principal, recovery))).toEqual(recovered);
+    const mcpRevoked = unwrap(
+      await rpc.revokeMcp(principal, {
+        authorization: writeAuthorization,
+        epoch: active.epoch,
+        consentRevision: active.consentRevision,
+      })
+    );
+    expect(mcpRevoked.mcpAllowed).toBe(false);
+    expect(mcpRevoked.nativeAllowed).toBe(true);
+    expect(await tool('get_journal_record', { kind: 'food', id: foodId })).toMatchObject({
+      ok: false,
+      error: { code: 'consent_changed' },
+    });
+    expect(
+      await rpc.changes(principal, {
+        epoch: active.epoch,
+        nativeRevision: recovered.nativeRevision,
+        cursor: 0,
+        limit: 1,
+      })
+    ).toMatchObject({ ok: true });
+  });
+});

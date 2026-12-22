@@ -164,7 +164,7 @@ export function describeJournalSchema(kind: RecordKind) {
   };
 }
 
-function journalName(kind: RecordKind, supplied?: string) {
+export function journalName(kind: RecordKind, supplied?: string) {
   const fixed = singleton[kind];
   if (fixed && supplied && supplied.toLowerCase() !== fixed) throw invalidRecord();
   const resolved =
@@ -186,7 +186,7 @@ function normalizeDate(value: unknown) {
   return value;
 }
 
-function validateRecord(kind: RecordKind, recordId: string, input: CloudObject) {
+export function validateRecord(kind: RecordKind, recordId: string, input: CloudObject) {
   const data = schemas[kind].parse(input) as CloudObject;
   const normalized = Object.fromEntries(
     Object.entries(data)
@@ -222,12 +222,41 @@ function validateRecord(kind: RecordKind, recordId: string, input: CloudObject) 
   };
 }
 
-function fieldsOnly(kind: RecordKind, raw: CloudObject) {
+function nutrientFields(value: unknown) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).filter(([key]) => Object.hasOwn(nutrients.shape, key))
+  );
+}
+
+export function fieldsOnly(kind: RecordKind, raw: CloudObject) {
   return Object.fromEntries(
     Object.keys(schemas[kind].shape)
       .filter((key) => Object.hasOwn(raw, key))
-      .map((key) => [key, raw[key]])
+      .map((key) => [
+        key,
+        key === 'nutrients' || key === 'manualMacroTargets' ? nutrientFields(raw[key]) : raw[key],
+      ])
   );
+}
+
+export function preserveNativeFields(current: CloudObject | null, validated: CloudObject) {
+  const data = { ...current, ...validated };
+  for (const key of ['nutrients', 'manualMacroTargets']) {
+    const prior = current?.[key];
+    const next = validated[key];
+    if (
+      prior &&
+      next &&
+      typeof prior === 'object' &&
+      typeof next === 'object' &&
+      !Array.isArray(prior) &&
+      !Array.isArray(next)
+    ) {
+      data[key] = { ...prior, ...next };
+    }
+  }
+  return data;
 }
 
 function encodePayload(record: CloudObject) {
@@ -287,7 +316,7 @@ function decodeRecord(kind: RecordKind, recordId: string, row: CloudObject): Jou
   return { kind, id: recordId, version: row.recordChangeTag, modifiedAt, data };
 }
 
-function publicRecord(record: JournalRecord) {
+export function publicRecord(record: JournalRecord) {
   return { ...record, data: record.data ? fieldsOnly(record.kind, record.data) : null };
 }
 
@@ -477,7 +506,7 @@ async function writeOperations(
   });
 }
 
-function sameData(a: CloudObject, b: CloudObject) {
+export function sameData(a: CloudObject, b: CloudObject) {
   const canonical = (value: unknown): string => {
     if (Array.isArray(value)) return JSON.stringify(value.map(canonical));
     if (value && typeof value === 'object') {
@@ -492,7 +521,7 @@ function sameData(a: CloudObject, b: CloudObject) {
   return canonical(a) === canonical(b);
 }
 
-function requireVersion(current: JournalRecord | null, expected: string) {
+export function requireVersion(current: JournalRecord | null, expected: string) {
   if (!current || current.version !== expected) {
     throw new ICloudError(
       'conflict',
@@ -531,17 +560,16 @@ function scaleNutrition(value: z.infer<typeof nutrients>, servings: number) {
   return Object.fromEntries(Object.entries(value).map(([key, amount]) => [key, amount * servings]));
 }
 
-async function foodEntryPatch(
-  client: ICloudClient,
-  owner: string,
+export async function foodEntryPatch(
   current: CloudObject,
-  patch: CloudObject
+  patch: CloudObject,
+  lookupFood: (id: string) => Promise<JournalRecord | null>
 ) {
   if (patch.nutrients || (patch.servings === undefined && patch.foodID === undefined)) return patch;
   const entry = schemas.foodEntry.parse(fieldsOnly('foodEntry', current));
   const servings = typeof patch.servings === 'number' ? patch.servings : entry.servings;
   const foodId = String(patch.foodID ?? entry.foodID).toLowerCase();
-  const food = await lookup(client, owner, 'food', foodId);
+  const food = await lookupFood(foodId);
   if (food?.data) {
     const saved = schemas.food.parse(fieldsOnly('food', food.data));
     return { ...patch, foodName: saved.name, nutrients: scaleNutrition(saved.nutrients, servings) };
@@ -554,13 +582,17 @@ async function foodEntryPatch(
   };
 }
 
+export function validateRecordPatch(kind: RecordKind, data: CloudObject) {
+  return schemas[kind].partial().parse(data) as CloudObject;
+}
+
 export async function updateJournalRecord(
   client: ICloudClient,
   owner: string,
   input: z.infer<typeof recordUpdate>
 ) {
   const key = journalName(input.kind, input.id);
-  const patch = schemas[input.kind].partial().parse(input.data) as CloudObject;
+  const patch = validateRecordPatch(input.kind, input.data);
   const current = requireVersion(
     await lookup(client, owner, input.kind, key.id),
     input.expectedVersion
@@ -568,11 +600,11 @@ export async function updateJournalRecord(
   const validated = validateRecord(input.kind, key.id, {
     ...(current.data ? fieldsOnly(input.kind, current.data) : {}),
     ...(input.kind === 'foodEntry' && current.data
-      ? await foodEntryPatch(client, owner, current.data, patch)
+      ? await foodEntryPatch(current.data, patch, (id) => lookup(client, owner, 'food', id))
       : patch),
   });
   // Preserve native fields added by later versions while accepting only known fields from MCP.
-  const data = { ...current.data, ...validated };
+  const data = preserveNativeFields(current.data, validated);
   const [record] = await writeOperations(client, owner, [
     changeOperation(input.kind, key.id, data, current),
   ]);
@@ -606,21 +638,37 @@ export async function logSavedFood(
   const entryId = input.id.toLowerCase();
   const existing = await lookup(client, owner, 'foodEntry', entryId);
   if (existing) {
-    const entry = existing.data;
-    if (
-      entry &&
-      String(entry.foodID).toLowerCase() === input.foodId.toLowerCase() &&
-      entry.servings === input.servings &&
-      entry.meal === input.meal &&
-      entry.timestamp === normalizeDate(input.timestamp)
-    ) {
-      return publicRecord(existing);
-    }
+    if (matchesSavedFoodLog(existing.data, input)) return publicRecord(existing);
     throw new ICloudError('conflict', 'This entry ID already exists. Read it before updating.');
   }
   const food = await lookup(client, owner, 'food', input.foodId.toLowerCase());
   if (!food?.data || food.data.isArchived)
     throw new ICloudError('not_found', 'Choose an active saved food.');
+  const { data, updatedFood } = savedFoodLogData(food, input);
+  const [entry] = await writeOperations(client, owner, [
+    changeOperation('foodEntry', entryId, data),
+    changeOperation('food', food.id, updatedFood, food),
+  ]);
+  return entry;
+}
+
+export function matchesSavedFoodLog(
+  entry: JournalRecord['data'],
+  input: z.infer<typeof savedFoodLog>
+) {
+  return (
+    !!entry &&
+    String(entry.foodID).toLowerCase() === input.foodId.toLowerCase() &&
+    entry.servings === input.servings &&
+    entry.meal === input.meal &&
+    entry.timestamp === normalizeDate(input.timestamp)
+  );
+}
+
+export function savedFoodLogData(food: JournalRecord, input: z.infer<typeof savedFoodLog>) {
+  if (!food.data || food.data.isArchived)
+    throw new ICloudError('not_found', 'Choose an active saved food.');
+  const entryId = input.id.toLowerCase();
   const item = schemas.food.parse(fieldsOnly('food', food.data));
   const nutrition = scaleNutrition(item.nutrients, input.servings);
   const data = validateRecord('foodEntry', entryId, {
@@ -634,9 +682,5 @@ export async function logSavedFood(
     labels: item.labels,
   });
   const updatedFood = { ...food.data, lastUsedAt: normalizeDate(input.timestamp) };
-  const [entry] = await writeOperations(client, owner, [
-    changeOperation('foodEntry', entryId, data),
-    changeOperation('food', food.id, updatedFood, food),
-  ]);
-  return entry;
+  return { data, updatedFood };
 }

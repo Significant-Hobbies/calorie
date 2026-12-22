@@ -97,11 +97,24 @@ export async function dailyNutrition(
   owner: string,
   input: z.infer<typeof dailyInput>
 ) {
+  dayBounds(input);
+  return dailyNutritionForRecords(await allRecords(client, owner), input, 'private-icloud');
+}
+
+export function dayBounds(input: z.infer<typeof dailyInput>) {
   const start = localMidnight(input.date, input.timezone);
   const end = localMidnight(addUtcDays(input.date, 1), input.timezone);
   if (start === null || end === null)
     throw new ICloudError('invalid_input', 'Choose a valid IANA timezone.');
-  const records = await allRecords(client, owner);
+  return { start, end };
+}
+
+export function dailyNutritionForRecords(
+  records: JournalRecord[],
+  input: z.infer<typeof dailyInput>,
+  source: 'private-icloud' | 'hosted-journal'
+) {
+  const { start, end } = dayBounds(input);
   const all = nutritionData(records);
   const inDay = (entry: { timestamp: string }) =>
     dateKey(Date.parse(entry.timestamp), input.timezone) === input.date;
@@ -117,7 +130,7 @@ export async function dailyNutrition(
   return {
     date: input.date,
     timezone: input.timezone,
-    source: 'private-icloud',
+    source,
     entries,
     waterEntries,
     totals: dailyTotals(entries, waterEntries),
@@ -130,7 +143,7 @@ export async function dailyNutrition(
   };
 }
 
-function historyDays(input: z.infer<typeof historyInput>) {
+export function historyDays(input: z.infer<typeof historyInput>) {
   const start = localMidnight(input.start, input.timezone);
   const end = localMidnight(addUtcDays(input.end, 1), input.timezone);
   const days = Math.round((Date.parse(input.end) - Date.parse(input.start)) / 86400000) + 1;
@@ -148,8 +161,17 @@ export async function nutritionHistory(
   owner: string,
   input: z.infer<typeof historyInput>
 ) {
+  historyDays(input);
+  return nutritionHistoryFromRecords(await allRecords(client, owner), input, 'private-icloud');
+}
+
+export function nutritionHistoryFromRecords(
+  records: JournalRecord[],
+  input: z.infer<typeof historyInput>,
+  source: 'private-icloud' | 'hosted-journal'
+) {
   const days = historyDays(input);
-  const all = nutritionData(await allRecords(client, owner));
+  const all = nutritionData(records);
   const count = Math.max(0, Math.min(input.limit, days - input.offset));
   const items = Array.from({ length: count }, (_, index) => {
     const day = addUtcDays(input.start, input.offset + index);
@@ -167,16 +189,20 @@ export async function nutritionHistory(
     items,
     total: days,
     nextOffset: input.offset + count < days ? input.offset + count : null,
-    source: 'private-icloud',
+    source,
   };
 }
 
-function page(records: JournalRecord[], input: { offset: number; limit: number }) {
+function page(
+  records: JournalRecord[],
+  input: { offset: number; limit: number },
+  source = 'private-icloud'
+) {
   return {
     items: records.slice(input.offset, input.offset + input.limit),
     total: records.length,
     nextOffset: input.offset + input.limit < records.length ? input.offset + input.limit : null,
-    source: 'private-icloud',
+    source,
   };
 }
 
@@ -185,8 +211,16 @@ export async function searchSavedFoods(
   owner: string,
   input: z.infer<typeof foodsInput>
 ) {
+  return searchSavedFoodsFromRecords(await allRecords(client, owner), input, 'private-icloud');
+}
+
+export function searchSavedFoodsFromRecords(
+  records: JournalRecord[],
+  input: z.infer<typeof foodsInput>,
+  source: 'private-icloud' | 'hosted-journal'
+) {
   const query = input.q?.toLowerCase() ?? '';
-  const foods = select(await allRecords(client, owner), 'food')
+  const foods = select(records, 'food')
     .filter(
       (item) =>
         item.data?.isArchived === (input.status === 'archived') &&
@@ -197,7 +231,7 @@ export async function searchSavedFoods(
         String(b.data?.lastUsedAt ?? '').localeCompare(String(a.data?.lastUsedAt ?? '')) ||
         String(a.data?.name).localeCompare(String(b.data?.name))
     );
-  return page(foods, input);
+  return page(foods, input, source);
 }
 
 export async function listGoalCycles(
@@ -205,8 +239,16 @@ export async function listGoalCycles(
   owner: string,
   input: z.infer<typeof cycleInput>
 ) {
-  const cycles = select(await allRecords(client, owner), 'goalCycle').sort((a, b) =>
+  return listGoalCyclesFromRecords(await allRecords(client, owner), input, 'private-icloud');
+}
+
+export function listGoalCyclesFromRecords(
+  records: JournalRecord[],
+  input: z.infer<typeof cycleInput>,
+  source: 'private-icloud' | 'hosted-journal'
+) {
+  const cycles = select(records, 'goalCycle').sort((a, b) =>
     String(b.data?.startOn).localeCompare(String(a.data?.startOn))
   );
-  return page(cycles, input);
+  return page(cycles, input, source);
 }
