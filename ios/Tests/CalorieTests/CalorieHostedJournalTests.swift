@@ -101,6 +101,10 @@ private actor HostedTransportFixture: CalorieHostedTransport {
             let request = try CalorieHostedWire.decode(CalorieHostedWire.Commit.self, from: payload)
             if let receipt = commitReceipts[request.requestId] { return try CalorieHostedWire.encode(receipt) }
             guard active, request.epoch == epoch else { throw HostedJournalError.invalidPayload }
+            for mutation in request.mutations {
+                let current = changes.last { $0.record.key == mutation.key }?.record
+                guard current?.version == mutation.expectedVersion, current != nil || mutation.payload != nil else { throw HostedJournalError.server(code: "conflict", status: 409) }
+            }
             let records = request.mutations.map { item in
                 HostedJournalRecord(kind: item.kind, id: item.id, version: UUID().uuidString.lowercased(), modifiedAt: 100, payload: item.payload)
             }
@@ -147,6 +151,22 @@ private actor HostedTransportFixture: CalorieHostedTransport {
     }
 
     func revokeMcpForTest() { mcpAllowed = false; consentRevision += 1 }
+
+    func changeRemoteFoodForTest(id: String) throws -> String {
+        guard let prior = changes.last(where: { $0.record.key == "food:\(id)" })?.record,
+              let payload = prior.payload, var object = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+              var nutrients = object["nutrients"] as? [String: Any] else { throw HostedJournalError.invalidPayload }
+        object["name"] = "Remote title"
+        object["futureRemoteField"] = "keep new remote value"
+        nutrients["futureRemoteNutrient"] = 7
+        object["nutrients"] = nutrients
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let version = UUID().uuidString.lowercased()
+        _ = commit([HostedJournalRecord(kind: "food", id: id, version: version, modifiedAt: 200, payload: String(decoding: data, as: UTF8.self))])
+        return version
+    }
+
+    func currentPayloadForTest(key: String) -> String? { changes.last { $0.record.key == key }?.record.payload }
 
     func appendMalformedProfileForTest() {
         let record = HostedJournalRecord(kind: "profile", id: CalorieMirrorNaming.profileID, version: UUID().uuidString.lowercased(), modifiedAt: 123, payload: #"{"recordType":"profile","name":"incomplete"}"#)
@@ -275,6 +295,53 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertEqual(pushes, 0)
         let saved = await fresh.saveFood(Food(name: "Should remain blocked", servingName: "portion", nutrients: .zero))
         XCTAssertFalse(saved)
+    }
+
+    func testExplicitConflictRebasePreservesRemoteUnknownFieldsAcrossDependentEdits() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
+        var initial = CalorieDocument.sample
+        initial.syncState = .synced
+        try await store.save(initial)
+        let source = HostedSourceFixture()
+        let client = HostedTransportFixture(store: store, source: source)
+        let model = model(store: store, source: source, client: client, mirror: HostedMirrorFixture())
+        await model.load()
+        await model.connectHosted(ticket: String(repeating: "c", count: 64), confirmed: true)
+        await model.connectHosted(ticket: "", confirmed: true)
+        model.setMCPRenewalForegroundActive(false)
+        while model.isSyncing { await Task.yield() }
+        var food = try XCTUnwrap(model.document.foods.first)
+        food.isFavorite.toggle()
+        let expectedFavorite = food.isFavorite
+        let first = await model.saveFood(food)
+        XCTAssertTrue(first)
+        food.defaultAmount = 2
+        let second = await model.saveFood(food)
+        XCTAssertTrue(second)
+        let key = "food:\(food.id.uuidString.lowercased())"
+        let remoteVersion = try await client.changeRemoteFoodForTest(id: food.id.uuidString.lowercased())
+        await Task.yield()
+        model.setMCPRenewalForegroundActive(true)
+        await model.syncNow()
+        while model.isSyncing { await Task.yield() }
+        XCTAssertTrue(model.hostedHasConflict)
+        XCTAssertEqual(model.hostedState?.records[key]?.record.version, remoteVersion)
+        XCTAssertEqual(model.hostedPendingCount, 2)
+        await model.resolveHostedConflict(keepLocal: true, confirmed: true)
+        for _ in 0..<100 where model.hostedPendingCount > 0 || model.isSyncing {
+            if !model.isSyncing { await model.syncNow() }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.hostedPendingCount, 0, model.hostedNotice ?? "Pending conflict did not settle")
+        let finalPayload = await client.currentPayloadForTest(key: key)
+        let result = try XCTUnwrap(finalPayload)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
+        XCTAssertEqual(object["futureRemoteField"] as? String, "keep new remote value")
+        XCTAssertEqual((object["nutrients"] as? [String: Any])?["futureRemoteNutrient"] as? Int, 7)
+        XCTAssertEqual(object["isFavorite"] as? Bool, expectedFavorite)
+        XCTAssertEqual(object["defaultAmount"] as? Double, 2)
     }
 
     func testMalformedHostedChangeCannotAdvanceCursorOrOverwritePendingIntent() async throws {

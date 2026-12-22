@@ -131,11 +131,11 @@ struct CalorieHostedJournalControls: View {
             Text("This device’s access is revoked. Its local journal and pending changes are preserved. Authorized ChatGPT access and the hosted journal remain active.")
         }
         .confirmationDialog("A journal record changed elsewhere", isPresented: $showConflict) {
-            Button("Use my pending changes") { Task { await model.resolveHostedConflict(keepLocal: true, confirmed: true) } }
+            Button("Use my version of conflicting records") { Task { await model.resolveHostedConflict(keepLocal: true, confirmed: true) } }
             Button("Use hosted journal", role: .destructive) { Task { await model.resolveHostedConflict(keepLocal: false, confirmed: true) } }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Export your journal and pending edits first if you want a backup. Choose whether to retry the conflicting local edit against current hosted versions or discard all pending edits and use the hosted journal.")
+            Text("Export your journal and pending edits first if you want a backup. Choose whether to replace the conflicting records with your local versions or discard all pending edits and use the hosted journal.")
         }
     }
 }

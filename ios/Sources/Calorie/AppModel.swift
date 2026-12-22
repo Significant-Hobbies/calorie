@@ -1832,6 +1832,30 @@ final class AppModel {
         return next
     }
 
+    private func typedHostedPayload(_ record: HostedJournalRecord) async throws -> String? {
+        guard record.payload != nil else { return nil }
+        var scratch = CalorieDocument()
+        try applyHostedRecord(record, to: &scratch)
+        guard let payload = try await canonicalHostedRecords(scratch)[record.key]?.payload else { throw HostedJournalError.invalidResponse }
+        return payload
+    }
+
+    /// A newly reserved request may follow a predecessor receipt or an
+    /// explicitly confirmed conflict rebase. Preserve fields this binary does
+    /// not know from the exact authoritative base version. A previously sent
+    /// request is immutable and never passes through this method again.
+    private func preserveHostedBaseFields(_ mutation: HostedJournalMutation, state: HostedJournalState) async throws -> HostedJournalMutation {
+        guard let current = state.records[mutation.key]?.record, current.version == mutation.expectedVersion,
+              current.payload != nil, let payload = mutation.payload else { return mutation }
+        let desired = HostedJournalRecord(kind: mutation.kind, id: mutation.id, version: current.version,
+                                          modifiedAt: current.modifiedAt, payload: payload)
+        let before = try await typedHostedPayload(current)
+        let after = try await typedHostedPayload(desired)
+        var updated = mutation
+        updated.payload = try CalorieHostedWire.mergeNativeFields(raw: current.payload, before: before, after: after)
+        return updated
+    }
+
     private func reserveHostedBatch(generation: UUID) async throws -> (HostedJournalState, HostedJournalBatch, Data)? {
         await acquireLocalWrite()
         defer { releaseLocalWrite() }
@@ -1841,6 +1865,11 @@ final class AppModel {
         if let reserved = batch.wirePayload {
             payload = reserved
         } else {
+            for index in batch.mutations.indices {
+                batch.mutations[index] = try await preserveHostedBaseFields(batch.mutations[index], state: state)
+            }
+            guard batch.mutations.allSatisfy({ ($0.payload?.utf8.count ?? 0) <= 100_000 }),
+                  batch.mutations.reduce(0, { $0 + ($1.payload?.utf8.count ?? 0) }) <= 500_000 else { throw HostedJournalError.invalidPayload }
             payload = try CalorieHostedWire.encode(CalorieHostedWire.Commit(epoch: epoch, requestId: batch.requestId, mutations: batch.mutations))
             batch.wirePayload = payload
             state.outbox[0] = batch
