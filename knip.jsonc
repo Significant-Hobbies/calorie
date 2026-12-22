@@ -5,7 +5,8 @@
     "*.config.ts"
   ],
   "ignoreDependencies": [
-    "jscpd"
+    "jscpd",
+    "cloudflare" // cloudflare:workers is a Worker runtime built-in.
   ],
   "ignoreIssues": {
     "src/agent-edge.mjs": [
@@ -17,6 +18,7 @@
   },
   "entry": [
     "src/worker.ts",
+    "src/worker/hosted-journal/entrypoint.ts",
     "scripts/build-readability.mjs"
   ]
 }

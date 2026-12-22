@@ -51,9 +51,13 @@ function database() {
   sql.exec(
     "CREATE TABLE account (userId TEXT, providerId TEXT, accountId TEXT); INSERT INTO account VALUES ('web-a', 'google', 'google-a'), ('web-b', 'google', 'google-b')"
   );
-  sql.exec(
-    readFileSync(new URL('../migrations/0009_icloud_mcp_connections.sql', import.meta.url), 'utf8')
-  );
+  for (const migration of [
+    '0009_icloud_mcp_connections.sql',
+    '0010_hosted_legacy_fences.sql',
+    '0011_hosted_account_retirement.sql',
+  ]) {
+    sql.exec(readFileSync(new URL(`../migrations/${migration}`, import.meta.url), 'utf8'));
+  }
   function prepare(query: string) {
     const statement = sql.prepare(query);
     return {

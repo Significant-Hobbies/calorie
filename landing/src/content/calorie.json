@@ -27,7 +27,7 @@
           "@type": "WebSite",
           "name": "Calorie",
           "url": "https://calorie.significanthobbies.com",
-          "description": "A private, local-first iPhone and iPad journal for food, four core nutrients, water, weight, routines, and transparent timing guidance. Optional Apple sign-in can add private Cloudflare sync.",
+          "description": "A private, local-first iPhone and iPad journal for food, four core nutrients, water, weight, routines, and transparent timing guidance. Private iCloud sync and separately consented hosted journal access are optional.",
           "image": "https://calorie.significanthobbies.com/images/brand/social.png"
         },
         {
@@ -178,7 +178,7 @@
       "id": "privacy",
       "eyebrow": "Private by default",
       "title": "The journal *stays yours.*",
-      "lede": "The default journal lives on the device and needs no account. Optional Sign in with Apple can keep a private, user-scoped copy in Cloudflare D1.",
+      "lede": "The default journal lives on the device and needs no account. Private iCloud sync is optional. Eligible internal testers may separately choose a hosted journal for device-independent MCP access.",
       "aside": [
         {
           "title": "Calorie may fit if",

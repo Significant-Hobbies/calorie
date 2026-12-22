@@ -13,6 +13,9 @@ function fixture() {
     '0001_initial.sql',
     '0007_native_auth_handoffs.sql',
     '0008_shared_family_identity.sql',
+    '0009_icloud_mcp_connections.sql',
+    '0010_hosted_legacy_fences.sql',
+    '0011_hosted_account_retirement.sql',
   ]) {
     sqlite.exec(readFileSync(new URL(`../migrations/${migration}`, import.meta.url), 'utf8'));
   }
@@ -215,4 +218,27 @@ describe('Better Auth installed-package compatibility', () => {
       0
     );
   });
+});
+
+it('blocks historical linked account deletion until the hosted journal is retired', async () => {
+  const { env, sqlite } = fixture();
+  sqlite
+    .prepare(
+      'INSERT INTO mcp_icloud_hosted_fences (subject,created_at,migration_id) VALUES (?,?,?)'
+    )
+    .run('fixture-google-subject', Date.now(), 'fixture-migration');
+  const request = () =>
+    new Request('https://calorie.example/api/app/data', {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer fixture-bearer-token' },
+    });
+  const blocked = await app.fetch(request(), env);
+  expect(blocked.status).toBe(409);
+  await expect(blocked.json()).resolves.toMatchObject({ code: 'HOSTED_JOURNAL_ERASE_REQUIRED' });
+  expect(sqlite.prepare('SELECT id FROM user WHERE id=?').get('fixture-user')).toBeTruthy();
+  sqlite
+    .prepare('UPDATE mcp_icloud_hosted_fences SET hosted_retired_at=? WHERE subject=?')
+    .run(Date.now(), 'fixture-google-subject');
+  const deleted = await app.fetch(request(), env);
+  expect(deleted.status).toBe(204);
 });

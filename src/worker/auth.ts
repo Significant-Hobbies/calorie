@@ -14,6 +14,7 @@ import {
 import { authenticateMcpRead } from '../server/read-tokens';
 import { applyCalorieUser, authenticateSharedIdentity } from './shared-identity';
 import type { App, AppContext } from './types';
+import { historicalJournalResponse } from './hosted-journal/legacy-access';
 
 function health(c: AppContext) {
   return c.json({
@@ -168,6 +169,14 @@ export function registerSessionMiddleware(app: App) {
     await next();
   });
 
+  app.use('/api/app/*', async (c, next) => {
+    const accountDelete =
+      c.req.method === 'DELETE' && new URL(c.req.url).pathname === '/api/app/data';
+    const response = await historicalJournalResponse(c, c.get('userId'), accountDelete);
+    if (response) return response;
+    await next();
+  });
+
   app.use('/api/mcp/*', async (c, next) => {
     const auth = await authenticateMcpRead(c.env.DB, c.req.header('Authorization'), c.env);
     if (auth.status === 'account_not_found') {
@@ -182,6 +191,8 @@ export function registerSessionMiddleware(app: App) {
     if (auth.status !== 'authorized') {
       return c.json({ code: 'UNAUTHORIZED', message: 'Provide a valid Calorie read token.' }, 401);
     }
+    const response = await historicalJournalResponse(c, auth.userId);
+    if (response) return response;
     c.set('mcpUserId', auth.userId);
     await next();
   });

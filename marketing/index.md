@@ -2,7 +2,7 @@
 
 > A private food journal for weight loss.
 
-A private, local-first iPhone and iPad journal for food, four core nutrients, water, weight, routines, and transparent timing guidance. Optional Apple sign-in can add private Cloudflare sync.
+A private, local-first iPhone and iPad journal for food, four core nutrients, water, weight, routines, and transparent timing guidance. Private iCloud sync and separately consented hosted journal access are optional.
 
 Status: Internal TestFlight only. No public invite or App Store listing..
 

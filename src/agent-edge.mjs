@@ -16,7 +16,7 @@ Calorie is for someone pursuing weight loss who wants practical daily context wi
 ## Public boundary
 
 - The website is a static product, privacy, support, and beta-status surface.
-- Optional Sign in with Apple adds private Cloudflare synchronization.
+- Optional private iCloud sync and separately consented hosted journal access are available according to the selected authority.
 - No public food, water, weight, profile, or journal data.
 - Access is currently limited to invited internal TestFlight testers.
 - There is no public invite, App Store listing, paid plan, subscription, or checkout.
@@ -34,7 +34,7 @@ ${AGENT_GUIDANCE}`,
 
 Calorie is a private, native food and body journal for someone pursuing weight loss. It keeps meal logging fast, tracks four core nutrients plus water, routines, weight, and goals, and derives fasting, exercise, and sleep estimates from visible inputs and rules.
 
-The public website is informational only. The private journal is available to invited internal TestFlight testers on iPhone and iPad, with optional Apple-authenticated Cloudflare synchronization. No personal journal records are public. There is no public invitation, App Store listing, paid plan, subscription, or checkout, and no permanent free-or-paid promise has been announced.
+The public website is informational only. The private journal is available to invited internal TestFlight testers on iPhone and iPad, with optional private iCloud sync and separately consented hosted journal access for eligible internal testers. No personal journal records are public. There is no public invitation, App Store listing, paid plan, subscription, or checkout, and no permanent free-or-paid promise has been announced.
 
 ## Public links
 
@@ -83,22 +83,23 @@ const PUBLIC_MARKDOWN = {
   '/': AGENT_SURFACE.indexMd,
   '/privacy': `# Calorie privacy
 
-Calorie is local-first. Foods, entries, four nutrients, water, routine check-offs, weight, goals, and profile fields stay on the iPhone or iPad unless the user chooses Sign in with Apple and private Cloudflare D1 sync.
+Calorie is local-first with optional private iCloud sync. Eligible internal testers can separately consent to a hosted journal in Calorie’s Cloudflare D1 service, including all native journal domains.
 
 ## Optional sync
 
-- Sync is user-scoped and is not required to open or use the local journal.
+- Sync is user-scoped and the local journal remains usable offline.
+- Hosted mode encrypts records, changes and receipts in product-isolated storage, with separately revocable native and delegated MCP grants. An authorized hosted write can commit while the device is offline.
 - The service stores the account and reliability records needed for authentication and synchronization.
 - One person's foods or entries must never be exposed to another person.
 
 ## Controls and boundaries
 
-- The native app provides local export and deletion controls.
+- The native app provides local export and deletion controls. Hosted erasure requires explicit consent and an exact exported projection, purges current hosted content, and retains a minimal authority fence. Encrypted D1 point-in-time backups can remain for up to 30 days depending on the plan.
 - Exported files become the user's responsibility outside the app.
 - Calorie is not medical care; timing and target estimates can be incomplete or wrong.
-- The static marketing page does not receive a local-only journal and does not run product analytics.
+- The static marketing site does not receive a local-only journal. Its website analytics are disclosed on the HTML privacy policy and are separate from the native app.
 
-Last updated: 2026-08-28
+Last updated: 2026-12-23
 `,
   '/support': `# Calorie support
 
@@ -124,7 +125,7 @@ Calorie is personal tracking software. It records information the user chooses t
 - There is no public distribution promise, paid plan, service-level commitment, or warranty that estimates are complete or accurate.
 - Users must not access another person's account or store information they do not have permission to keep.
 
-Last updated: 2026-08-28
+Last updated: 2026-12-23
 `,
   '/accessibility': `# Calorie accessibility
 
@@ -175,7 +176,7 @@ Calorie has no paid plan, subscription, or checkout. Access is currently limited
 
 This describes the current beta state. It is not a permanent promise that a future public release will be free or paid.
 
-The local journal needs no account. Optional Sign in with Apple adds a private, user-scoped Cloudflare sync copy without making the network part of the launch path.
+The local journal remains usable offline. Optional private iCloud sync and separately consented hosted journal mode are available according to the user’s selected authority.
 `;
 
 const AGENTS_MD = `---
@@ -219,7 +220,7 @@ Use this skill when someone wants to understand whether Calorie fits their food-
 1. Establish that Calorie is a native iPhone and iPad journal for someone pursuing weight loss.
 2. Describe the fast logging loop: saved or one-off food, amount, real eating time, and four nutrients.
 3. Explain that timestamps and personal targets drive visible fasting, exercise, and sleep estimates.
-4. Separate the device-local default from optional Apple-authenticated private Cloudflare sync.
+4. Distinguish the local journal, optional private iCloud sync, and separately consented hosted journal mode.
 5. State the current distribution boundary: invited internal TestFlight testers only.
 6. End with the relevant public page: product, privacy, support, accessibility, terms, or beta status.
 

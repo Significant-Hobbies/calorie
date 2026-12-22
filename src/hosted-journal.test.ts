@@ -1,6 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getPlatformProxy } from 'wrangler';
+import { ownerKey } from 'significant-hobbies-hub/hosted-journal';
+import { HostedJournalRuntime } from './worker/hosted-journal/runtime';
 import type { HostedPrincipal, HostedRecord, StageInput } from './worker/hosted-journal/contract';
 import { JournalCipher, snapshotDigest } from './worker/hosted-journal/crypto';
 import { HostedJournalRpc } from './worker/hosted-journal/index';
@@ -112,7 +114,9 @@ function unwrap<T>(
   return response.data;
 }
 
-let platform: Awaited<ReturnType<typeof getPlatformProxy<{ HOSTED_TEST_DB: D1Database }>>>;
+let platform: Awaited<
+  ReturnType<typeof getPlatformProxy<{ HOSTED_TEST_DB: D1Database; LEGACY_TEST_DB: D1Database }>>
+>;
 let db: D1Database;
 let rpc: HostedJournalRpc;
 let pair: CryptoKeyPair;
@@ -212,7 +216,7 @@ beforeAll(async () => {
   });
   db = platform.env.HOSTED_TEST_DB;
   const schema = await readFile(
-    new URL('./worker/hosted-journal/schema.sql', import.meta.url),
+    new URL('../hosted-migrations/0001_hosted_journal.sql', import.meta.url),
     'utf8'
   );
   await db.batch(
@@ -251,6 +255,20 @@ afterAll(async () => {
 });
 
 describe('isolated hosted journal SQL authority', () => {
+  it('uses the exact pinned shared core schema', async () => {
+    expect(
+      await readFile(
+        new URL('../hosted-migrations/0001_hosted_journal.sql', import.meta.url),
+        'utf8'
+      )
+    ).toBe(
+      await readFile(
+        new URL(import.meta.resolve('significant-hobbies-hub/hosted-journal/schema.sql')),
+        'utf8'
+      )
+    );
+  });
+
   it('stages all native domains losslessly and returns an owner-scoped monotonic feed', async () => {
     expect(active).toMatchObject({
       state: 'active',
@@ -783,5 +801,230 @@ describe('isolated hosted journal SQL authority', () => {
         limit: 1,
       })
     ).toMatchObject({ ok: true });
+  });
+  it('reauthorizes revoked MCP consent with the exact current native grant and revision', async () => {
+    const owner = {
+      ...principal,
+      subject: 'google-oauth2|synthetic-reauthorization',
+      appleOwnerFingerprint: '8'.repeat(64),
+    };
+    const activeOwner = await qualify(owner, '5'.repeat(64));
+    const token = await bearer('calorie.read calorie.write', owner.subject);
+    const revoked = unwrap(
+      await rpc.revokeMcp(owner, {
+        epoch: activeOwner.epoch,
+        consentRevision: activeOwner.consentRevision,
+        authorization: token,
+      })
+    );
+    expect(revoked.mcpAllowed).toBe(false);
+    const input = {
+      epoch: revoked.epoch,
+      nativeRevision: revoked.nativeRevision,
+      consentRevision: revoked.consentRevision,
+      confirm: true as const,
+    };
+    const granted = unwrap(await rpc.authorizeMcp(owner, input));
+    expect(granted).toMatchObject({
+      mcpAllowed: true,
+      consentRevision: revoked.consentRevision + 1,
+    });
+    expect(unwrap(await rpc.authorizeMcp(owner, input))).toEqual(granted);
+    expect(
+      await rpc.authorizeMcp(owner, { ...input, consentRevision: input.consentRevision - 1 })
+    ).toMatchObject({
+      ok: false,
+      error: { code: 'conflict' },
+    });
+    expect(
+      await rpc.tool(owner, {
+        authorization: token,
+        epoch: granted.epoch,
+        consentRevision: revoked.consentRevision,
+        tool: 'get_journal_record',
+        args: { kind: 'food', id: foodId },
+      })
+    ).toMatchObject({ ok: false, error: { code: 'consent_changed' } });
+    expect(
+      await rpc.tool(owner, {
+        authorization: token,
+        epoch: granted.epoch,
+        consentRevision: granted.consentRevision,
+        tool: 'get_journal_record',
+        args: { kind: 'food', id: foodId },
+      })
+    ).toMatchObject({ ok: true });
+  });
+
+  it('atomically erases an exact exported journal and keeps a terminal authority fence', async () => {
+    const owner = {
+      ...principal,
+      subject: 'google-oauth2|synthetic-erasure',
+      appleOwnerFingerprint: 'f'.repeat(64),
+    };
+    const activated = await qualify(owner, '9'.repeat(64));
+    const input = {
+      epoch: activated.epoch,
+      nativeRevision: activated.nativeRevision,
+      sequence: activated.sequence,
+      count: activated.staged.records.length,
+      digest: await snapshotDigest(activated.staged.records),
+      confirm: true as const,
+    };
+    expect(await rpc.erase(owner, { ...input, sequence: input.sequence - 1 })).toMatchObject({
+      ok: false,
+      error: { code: 'conflict' },
+    });
+    const erased = unwrap(await rpc.erase(owner, input));
+    expect(erased).toMatchObject({ state: 'frozen', nativeAllowed: false, mcpAllowed: false });
+    expect(unwrap(await rpc.erase(owner, input))).toEqual(erased);
+    expect(await rpc.erase(owner, { ...input, digest: '0'.repeat(64) })).toMatchObject({
+      ok: false,
+      error: { code: 'conflict' },
+    });
+    for (const table of ['hosted_records', 'hosted_changes', 'hosted_receipts']) {
+      expect(
+        await db
+          .prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE owner_id=?`)
+          .bind(await ownerKey('calorie', owner))
+          .first<number>('count')
+      ).toBe(0);
+    }
+    expect(await rpc.prepare(owner, { migrationId: '8'.repeat(64) })).toMatchObject({
+      ok: false,
+      error: { code: 'conflict' },
+    });
+  });
+
+  it('gates the private runtime and atomically fences legacy sessions without cancelling an uncertain lease', async () => {
+    const legacy = platform.env.LEGACY_TEST_DB;
+    await legacy
+      .prepare('CREATE TABLE account (accountId TEXT, providerId TEXT, userId TEXT)')
+      .run();
+    for (const name of [
+      '0009_icloud_mcp_connections.sql',
+      '0010_hosted_legacy_fences.sql',
+      '0011_hosted_account_retirement.sql',
+    ]) {
+      const sql = await readFile(new URL(`../migrations/${name}`, import.meta.url), 'utf8');
+      const statements = sql.match(
+        /CREATE TABLE[\s\S]*?;|CREATE INDEX[\s\S]*?;|CREATE TRIGGER[\s\S]*?END;|ALTER TABLE[\s\S]*?;/gu
+      );
+      expect(statements?.length).toBeGreaterThan(0);
+      await legacy.batch(statements!.map((statement) => legacy.prepare(statement)));
+    }
+    const rawSubject = 'synthetic-legacy-runtime';
+    await legacy
+      .prepare(
+        "INSERT INTO account (accountId,providerId,userId) VALUES (?,'google','synthetic-user')"
+      )
+      .bind(rawSubject)
+      .run();
+    const owner = {
+      ...principal,
+      subject: `google-oauth2|${rawSubject}`,
+      appleOwnerFingerprint: '7'.repeat(64),
+    };
+    await legacy
+      .prepare(
+        'INSERT INTO mcp_icloud_connections (subject, cloudkit_owner, encrypted_token, lease_id) VALUES (?, ?, ?, ?)'
+      )
+      .bind(rawSubject, 'synthetic-apple', 'synthetic-encrypted-token', 'uncertain-lease')
+      .run();
+    await legacy
+      .prepare(
+        'INSERT INTO mcp_icloud_pairings (ticket_hash, subject, expires_at) VALUES (?, ?, ?)'
+      )
+      .bind('synthetic-ticket', rawSubject, Date.now() + 60_000)
+      .run();
+    const runtimeEnv = {
+      ...environment,
+      DB: legacy,
+      HOSTED_JOURNAL_DB: db,
+      HOSTED_JOURNAL_KEYS: JSON.stringify({
+        current: 'fixture-v1',
+        keys: { 'fixture-v1': base64(new Uint8Array(32).buffer) },
+      }),
+      HOSTED_JOURNAL_MODE: 'qualification',
+      HOSTED_JOURNAL_QUALIFICATION_SUBJECT: owner.subject,
+    };
+    const runtime = new HostedJournalRuntime(runtimeEnv);
+    expect(await runtime.prepare(principal, { migrationId: '6'.repeat(64) })).toMatchObject({
+      ok: false,
+      error: { code: 'unavailable' },
+    });
+    expect(await runtime.prepare(owner, { migrationId: '6'.repeat(64) })).toMatchObject({
+      ok: false,
+      error: { code: 'busy' },
+    });
+    expect(
+      await legacy
+        .prepare('SELECT lease_id FROM mcp_icloud_connections WHERE subject=?')
+        .bind(rawSubject)
+        .first('lease_id')
+    ).toBe('uncertain-lease');
+    await legacy
+      .prepare('UPDATE mcp_icloud_connections SET lease_id=NULL WHERE subject=?')
+      .bind(rawSubject)
+      .run();
+    const prepared = unwrap(await runtime.prepare(owner, { migrationId: '6'.repeat(64) }));
+    expect(prepared.state).toBe('staging');
+    await expect(
+      legacy.prepare('DELETE FROM account WHERE accountId=?').bind(rawSubject).run()
+    ).rejects.toThrow();
+    expect(
+      await legacy
+        .prepare('SELECT COUNT(*) AS count FROM mcp_icloud_connections WHERE subject=?')
+        .bind(rawSubject)
+        .first('count')
+    ).toBe(0);
+    expect(
+      await legacy
+        .prepare('SELECT COUNT(*) AS count FROM mcp_icloud_pairings WHERE subject=?')
+        .bind(rawSubject)
+        .first('count')
+    ).toBe(0);
+    await expect(
+      legacy
+        .prepare(
+          'INSERT INTO mcp_icloud_connections (subject, cloudkit_owner, encrypted_token) VALUES (?,?,?)'
+        )
+        .bind(rawSubject, 'synthetic-apple', 'opaque')
+        .run()
+    ).rejects.toThrow();
+    await expect(
+      legacy
+        .prepare(
+          'INSERT INTO mcp_icloud_pairings (subject, ticket_hash, expires_at) VALUES (?,?,?)'
+        )
+        .bind(rawSubject, 'new-ticket', 100)
+        .run()
+    ).rejects.toThrow();
+    const paused = new HostedJournalRuntime({ ...runtimeEnv, HOSTED_JOURNAL_MODE: 'paused' });
+    expect(await paused.prepare(owner, { migrationId: '7'.repeat(64) })).toMatchObject({
+      ok: false,
+    });
+    expect(unwrap(await paused.run(owner, true, (service) => service.authority(owner)))).toEqual(
+      prepared
+    );
+    const aborted = unwrap(
+      await paused.terminal(owner, (service) =>
+        service.abort(owner, {
+          epoch: prepared.epoch,
+          nativeRevision: prepared.nativeRevision,
+        })
+      )
+    );
+    expect(aborted.state).toBe('cancelled');
+    expect(
+      (await legacy.prepare('DELETE FROM account WHERE accountId=?').bind(rawSubject).run()).meta
+        .changes
+    ).toBe(1);
+    expect(
+      await legacy
+        .prepare('SELECT COUNT(*) AS count FROM mcp_icloud_hosted_fences WHERE subject=?')
+        .bind(rawSubject)
+        .first('count')
+    ).toBe(1);
   });
 });
