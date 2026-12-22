@@ -28,7 +28,7 @@ const nutrition = z.looseObject({
 const strings = z.array(z.string()).nullish();
 // These represent native Codable shapes. MCP has its own narrower mutation schema.
 // Historical native values and unknown fields must survive without normalization.
-const nativeSchemas = {
+export const nativeSchemas = {
   food: z.looseObject({
     id: uuid,
     recordType: z.literal('food'),

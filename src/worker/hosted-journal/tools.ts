@@ -20,49 +20,28 @@ import {
   schemaRequest,
   validateRecord,
   validateRecordPatch,
-  type RecordKind,
 } from '../icloud-records';
-import {
-  cycleInput,
-  dailyInput,
-  dayBounds,
-  dailyNutritionForRecords,
-  foodsInput,
-  historyInput,
-  historyDays,
-  listGoalCyclesFromRecords,
-  nutritionHistoryFromRecords,
-  searchSavedFoodsFromRecords,
-} from '../icloud-nutrition';
+import { cycleInput, dailyInput, foodsInput, historyInput } from '../icloud-nutrition';
 import {
   byteLength,
   HostedJournalError,
   type HostedPrincipal,
-  type HostedRecord,
   type HostedToolRequest,
 } from './contract';
+import { authorityResult, type HostedStore, type MutationPlan, type Owner } from './store';
+
 import {
-  authorityResult,
-  type HostedStore,
-  type MutationPlan,
-  newRecord,
-  type Owner,
-} from './store';
+  dailyContextInput,
+  routineCheckInInput,
+  setDailyContext,
+  setRoutineCheckIn,
+} from './actions';
+import { asJournal, type Context, lookup, recordWrite } from './records';
 
-const MAX_SCAN_RECORDS = 6_000;
-const MAX_SCAN_BYTES = 8_000_000;
+import { hostedDailyNutrition, hostedNutritionHistory } from './summaries';
+import { listHostedGoalCycles, MAX_PAGE_ITEM_BYTES, searchHostedFoods } from './catalog';
+
 const MAX_TOOL_RESPONSE_BYTES = 300_000;
-const MAX_PAGE_ITEM_BYTES = 250_000;
-
-function asJournal(record: HostedRecord): JournalRecord {
-  return {
-    kind: record.kind,
-    id: record.id,
-    version: record.version,
-    modifiedAt: record.modifiedAt,
-    data: record.payload === null ? null : JSON.parse(record.payload),
-  };
-}
 
 function requireMcp(
   owner: Owner,
@@ -87,24 +66,6 @@ function requireMcp(
       'consent_changed',
       'The hosted journal is unavailable or access has changed.'
     );
-}
-
-type Context = { store: HostedStore; owner: Owner };
-async function lookup(context: Context, kind: RecordKind, id: string) {
-  const record = await context.store.read(context.owner, kind, id);
-  return record ? asJournal(record) : null;
-}
-
-function recordWrite(
-  kind: RecordKind,
-  id: string,
-  data: JournalRecord['data'],
-  prior: JournalRecord | null
-) {
-  return newRecord(
-    { kind, id, payload: data === null ? null : JSON.stringify(data) },
-    prior && { ...prior, payload: prior.data === null ? null : JSON.stringify(prior.data) }
-  );
 }
 
 async function getRecord(context: Context, input: z.infer<typeof recordKey>) {
@@ -216,50 +177,6 @@ async function listRecords(context: Context, input: z.infer<typeof recordList>) 
   };
 }
 
-function boundOffsetPage<
-  T extends { items: JournalRecord[]; total: number; nextOffset: number | null },
->(page: T, offset: number) {
-  let bytes = 0;
-  const items = [];
-  for (const item of page.items) {
-    bytes += byteLength(JSON.stringify(item));
-    if (bytes > MAX_PAGE_ITEM_BYTES) break;
-    items.push(item);
-  }
-  return {
-    ...page,
-    items,
-    nextOffset: offset + items.length < page.total ? offset + items.length : null,
-  };
-}
-
-async function scan(context: Context, kinds: readonly RecordKind[]) {
-  const records: JournalRecord[] = [];
-  let scanned = 0;
-  let bytes = 0;
-  let after = { kind: '', id: '' };
-  while (scanned <= MAX_SCAN_RECORDS) {
-    const page = await context.store.scanPage(context.owner, after, kinds);
-    scanned += page.length;
-    for (const record of page) {
-      bytes += byteLength(record.payload ?? '');
-      if (scanned > MAX_SCAN_RECORDS || bytes > MAX_SCAN_BYTES)
-        throw new HostedJournalError(
-          'too_many_records',
-          'The journal exceeds this summary window. Use paginated record reads.'
-        );
-      if (record.payload !== null) records.push(publicRecord(asJournal(record)));
-    }
-    const last = page.at(-1);
-    if (!last) return records;
-    after = { kind: last.kind, id: last.id };
-  }
-  throw new HostedJournalError(
-    'too_many_records',
-    'The journal exceeds this summary window. Use paginated record reads.'
-  );
-}
-
 function readTool<T>(
   schema: z.ZodType<T>,
   run: (context: Context, input: T) => Promise<object> | object
@@ -312,34 +229,16 @@ const tools = {
     deleteRecord
   ),
   log_saved_food: writeTool(savedFoodLog, (input) => input.id.toLowerCase(), logFood),
-  search_saved_foods: readTool(foodsInput, async (context, input) =>
-    boundOffsetPage(
-      searchSavedFoodsFromRecords(await scan(context, ['food']), input, 'hosted-journal'),
-      input.offset
-    )
+  set_daily_context: writeTool(dailyContextInput, (input) => input.requestId, setDailyContext),
+  set_routine_check_in: writeTool(
+    routineCheckInInput,
+    (input) => input.requestId,
+    setRoutineCheckIn
   ),
-  get_daily_nutrition: readTool(dailyInput, async (context, input) => {
-    dayBounds(input);
-    return dailyNutritionForRecords(
-      await scan(context, ['foodEntry', 'waterEntry', 'profile']),
-      input,
-      'hosted-journal'
-    );
-  }),
-  get_nutrition_history: readTool(historyInput, async (context, input) => {
-    historyDays(input);
-    return nutritionHistoryFromRecords(
-      await scan(context, ['foodEntry', 'waterEntry']),
-      input,
-      'hosted-journal'
-    );
-  }),
-  list_goal_cycles: readTool(cycleInput, async (context, input) =>
-    boundOffsetPage(
-      listGoalCyclesFromRecords(await scan(context, ['goalCycle']), input, 'hosted-journal'),
-      input.offset
-    )
-  ),
+  search_saved_foods: readTool(foodsInput, searchHostedFoods),
+  get_daily_nutrition: readTool(dailyInput, hostedDailyNutrition),
+  get_nutrition_history: readTool(historyInput, hostedNutritionHistory),
+  list_goal_cycles: readTool(cycleInput, listHostedGoalCycles),
 };
 
 export class HostedJournalTools {

@@ -165,7 +165,7 @@ export async function nutritionHistory(
   return nutritionHistoryFromRecords(await allRecords(client, owner), input, 'private-icloud');
 }
 
-export function nutritionHistoryFromRecords(
+function nutritionHistoryFromRecords(
   records: JournalRecord[],
   input: z.infer<typeof historyInput>,
   source: 'private-icloud' | 'hosted-journal'
@@ -214,7 +214,7 @@ export async function searchSavedFoods(
   return searchSavedFoodsFromRecords(await allRecords(client, owner), input, 'private-icloud');
 }
 
-export function searchSavedFoodsFromRecords(
+function searchSavedFoodsFromRecords(
   records: JournalRecord[],
   input: z.infer<typeof foodsInput>,
   source: 'private-icloud' | 'hosted-journal'
@@ -242,7 +242,7 @@ export async function listGoalCycles(
   return listGoalCyclesFromRecords(await allRecords(client, owner), input, 'private-icloud');
 }
 
-export function listGoalCyclesFromRecords(
+function listGoalCyclesFromRecords(
   records: JournalRecord[],
   input: z.infer<typeof cycleInput>,
   source: 'private-icloud' | 'hosted-journal'
