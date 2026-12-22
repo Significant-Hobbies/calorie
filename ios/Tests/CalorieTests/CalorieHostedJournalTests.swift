@@ -148,6 +148,11 @@ private actor HostedTransportFixture: CalorieHostedTransport {
 
     func revokeMcpForTest() { mcpAllowed = false; consentRevision += 1 }
 
+    func appendMalformedProfileForTest() {
+        let record = HostedJournalRecord(kind: "profile", id: CalorieMirrorNaming.profileID, version: UUID().uuidString.lowercased(), modifiedAt: 123, payload: #"{"recordType":"profile","name":"incomplete"}"#)
+        _ = commit([record])
+    }
+
     private func commit(_ records: [HostedJournalRecord]) -> CalorieHostedWire.Receipt {
         for record in records { changes.append(HostedVersionedRecord(record: record, sequence: Int64(changes.count + 1))) }
         return CalorieHostedWire.Receipt(records: records, sequence: Int64(changes.count))
@@ -270,6 +275,43 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertEqual(pushes, 0)
         let saved = await fresh.saveFood(Food(name: "Should remain blocked", servingName: "portion", nutrients: .zero))
         XCTAssertFalse(saved)
+    }
+
+    func testMalformedHostedChangeCannotAdvanceCursorOrOverwritePendingIntent() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
+        var sourceDocument = CalorieDocument.sample
+        sourceDocument.syncState = .synced
+        try await store.save(sourceDocument)
+        let source = HostedSourceFixture()
+        let client = HostedTransportFixture(store: store, source: source)
+        let mirror = HostedMirrorFixture()
+        let model = model(store: store, source: source, client: client, mirror: mirror)
+        await model.load()
+        await model.connectHosted(ticket: String(repeating: "c", count: 64), confirmed: true)
+        await model.connectHosted(ticket: "", confirmed: true)
+        XCTAssertEqual(model.hostedState?.phase, .active)
+        model.setMCPRenewalForegroundActive(false)
+        while model.isSyncing { await Task.yield() }
+        var profile = model.document.profile
+        profile.name = "Preserve pending local profile"
+        let updated = await model.updateProfile(profile)
+        XCTAssertTrue(updated)
+        let cursor = try XCTUnwrap(model.hostedState?.cursor)
+        let originalVersion = model.hostedState?.records["profile:\(CalorieMirrorNaming.profileID)"]?.record.version
+        await client.appendMalformedProfileForTest()
+        await Task.yield()
+        model.setMCPRenewalForegroundActive(true)
+        await model.syncNow()
+        while model.isSyncing { await Task.yield() }
+        XCTAssertEqual(model.hostedState?.cursor, cursor)
+        XCTAssertEqual(model.hostedState?.records["profile:\(CalorieMirrorNaming.profileID)"]?.record.version, originalVersion)
+        XCTAssertEqual(model.hostedPendingCount, 1)
+        XCTAssertEqual(model.document.profile.name, profile.name)
+        XCTAssertNotNil(model.hostedNotice)
+        let commits = await client.commitCalls
+        XCTAssertTrue(commits.isEmpty)
     }
 
     func testWireUsesExplicitNullsAndPreservesUnknownNativeFields() throws {

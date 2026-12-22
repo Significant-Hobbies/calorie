@@ -206,8 +206,8 @@ public struct HostedJournalState: Codable, Equatable, Sendable {
 
     public mutating func acceptReceipt(records incoming: [HostedJournalRecord], sequence: Int64) throws {
         guard let first = outbox.first, first.dependencies.isEmpty, first.wirePayload != nil,
-              incoming.count == first.mutations.count, sequence >= Int64(incoming.count),
-              zip(incoming, first.mutations).allSatisfy({ $0.key == $1.key && $0.payload == $1.payload && $0.validVersion }) else {
+              incoming.count == first.mutations.count, (Int64(incoming.count)...9_007_199_254_740_991).contains(sequence),
+              zip(incoming, first.mutations).allSatisfy({ $0.key == $1.key && $0.payload == $1.payload && $0.validVersion && (-9_007_199_254_740_991...9_007_199_254_740_991).contains($0.modifiedAt) }) else {
             throw CocoaError(.fileReadCorruptFile)
         }
         outbox.removeFirst()

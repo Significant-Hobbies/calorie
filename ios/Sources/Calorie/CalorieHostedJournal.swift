@@ -96,7 +96,8 @@ enum CalorieHostedWire {
     }
 
     static func mirror(_ record: HostedJournalRecord) throws -> MirrorRecord {
-        guard record.validVersion, let kind = CalorieMirrorNaming.Kind(rawValue: record.kind),
+        guard record.validVersion, (-9_007_199_254_740_991...9_007_199_254_740_991).contains(record.modifiedAt),
+              (record.payload?.utf8.count ?? 0) <= 100_000, let kind = CalorieMirrorNaming.Kind(rawValue: record.kind),
               canonicalID(kind, id: record.id) else { throw HostedJournalError.invalidResponse }
         let name = "\(kind.prefix)-\(record.id)"
         let payload = try record.payload.map { value -> Data in

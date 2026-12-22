@@ -116,7 +116,7 @@ struct CalorieHostedJournalControls: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This moves all journal data, including food, weight, routines, profiles, cycle context and notes, to Calorie’s encrypted hosted storage. Approve ChatGPT access with your existing Calorie scopes. Update or close any older devices before setup. The private iCloud journal becomes a read-only recovery copy after activation.")
+            Text("This moves all journal data, including food, weight, routines, profiles, cycle context and notes, to Calorie’s encrypted hosted storage. Approve ChatGPT access with your existing Calorie scopes. Close Calorie on every other device until setup finishes, and update older app versions before using them again. The private iCloud journal becomes a read-only recovery copy after activation.")
         }
         .confirmationDialog("Cancel hosted setup?", isPresented: $showCancel) {
             Button("Cancel migration", role: .destructive) { Task { await model.cancelHostedSetup(confirmed: true) } }

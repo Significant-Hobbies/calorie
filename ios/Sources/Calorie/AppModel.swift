@@ -858,6 +858,10 @@ final class AppModel {
         // A native command already executing has the same exclusive journal.
         // Reject immediately so local forms keep their inputs and never queue
         // repeated taps for a second mutation when the cloud operation returns.
+        guard !hostedBusy else {
+            message = "Finish the hosted journal operation before editing your journal."
+            return false
+        }
         guard !mcpCommandInProgress else {
             message = "ChatGPT is updating your journal. Try again when it finishes."
             return false
@@ -1368,10 +1372,28 @@ final class AppModel {
         return result
     }
 
-    private func applyHostedRecord(_ record: HostedJournalRecord, to next: inout CalorieDocument) throws {
+    private func validateHostedRecord(_ record: HostedJournalRecord) throws -> MirrorRecord {
         let mirror = try CalorieHostedWire.mirror(record)
         guard let kind = CalorieMirrorNaming.kind(of: mirror.name) else { throw HostedJournalError.invalidResponse }
         try validateMirrorRecordIdentity(mirror, kind: kind)
+        switch kind {
+        case .profile:
+            guard let payload = mirror.payload else { throw HostedJournalError.invalidResponse }
+            _ = try decode(Profile.self, from: payload)
+        case .cycleContext:
+            guard let payload = mirror.payload else { throw HostedJournalError.invalidResponse }
+            _ = try decode(CycleContext.self, from: payload)
+        case .theme:
+            guard let payload = mirror.payload else { throw HostedJournalError.invalidResponse }
+            _ = try decode(MirrorThemePayload.self, from: payload)
+        default: break
+        }
+        return mirror
+    }
+
+    private func applyHostedRecord(_ record: HostedJournalRecord, to next: inout CalorieDocument) throws {
+        let mirror = try validateHostedRecord(record)
+        guard let kind = CalorieMirrorNaming.kind(of: mirror.name) else { throw HostedJournalError.invalidResponse }
         if let payload = mirror.payload {
             _ = try applyUpsert(kind: kind, payload: payload, to: &next)
         } else {
@@ -1776,12 +1798,13 @@ final class AppModel {
         await acquireLocalWrite()
         defer { releaseLocalWrite() }
         guard generation == storeGeneration, var state = hostedState, state.epoch == epoch, state.cursor == cursor,
-              page.changes.count <= 20, page.nextCursor == cursor + Int64(page.changes.count),
+              state.phase == .active || state.phase == .recovering, page.changes.count <= 20,
+              page.changes.reduce(0, { $0 + ($1.record.payload?.utf8.count ?? 0) }) <= 500_000, page.nextCursor == cursor + Int64(page.changes.count),
               !page.hasMore || !page.changes.isEmpty else { throw HostedJournalError.invalidResponse }
         var next = document
         for (index, change) in page.changes.enumerated() {
             guard change.sequence == cursor + Int64(index) + 1 else { throw HostedJournalError.invalidResponse }
-            _ = try CalorieHostedWire.mirror(change.record)
+            _ = try validateHostedRecord(change.record)
             if (state.records[change.record.key]?.sequence ?? 0) < change.sequence {
                 state.records[change.record.key] = change
                 if state.phase == .active && !state.pendingKeys.contains(change.record.key) {
@@ -1857,7 +1880,7 @@ final class AppModel {
         await synchronizeHosted()
         await acquireLocalWrite()
         defer { releaseLocalWrite() }
-        guard var state = hostedState, state.phase == .active, let first = state.outbox.first, first.conflict else { return }
+        guard !hostedBusy, !isSyncing, var state = hostedState, state.phase == .active, let first = state.outbox.first, first.conflict else { return }
         do {
             var next = document
             if keepLocal {
