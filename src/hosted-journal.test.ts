@@ -1,11 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getPlatformProxy } from 'wrangler';
-import { ownerKey } from 'significant-hobbies-hub/hosted-journal';
+import { ownerKey, sha256 } from 'significant-hobbies-hub/hosted-journal';
 import { HostedJournalRuntime } from './worker/hosted-journal/runtime';
 import type { HostedPrincipal, HostedRecord, StageInput } from './worker/hosted-journal/contract';
 import { JournalCipher, snapshotDigest } from './worker/hosted-journal/crypto';
 import { HostedJournalRpc } from './worker/hosted-journal/index';
+import { scanRecords } from './worker/hosted-journal/records';
 
 const issuer = 'https://fleet-test.us.auth0.com/';
 const audience = 'https://mcp.significanthobbies.com/calorie/mcp';
@@ -119,6 +120,7 @@ let platform: Awaited<
 >;
 let db: D1Database;
 let rpc: HostedJournalRpc;
+let cipher: JournalCipher;
 let pair: CryptoKeyPair;
 let keys: Parameters<typeof import('./server/auth0-mcp').verifyCalorieAuth0Grant>[2];
 const migrationId = '1'.repeat(64);
@@ -241,12 +243,8 @@ beforeAll(async () => {
   )) as CryptoKeyPair;
   const jwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
   keys = [{ ...jwk, kty: 'RSA', alg: 'RS256', kid: 'synthetic' }];
-  rpc = new HostedJournalRpc(
-    db,
-    new JournalCipher('test-key', new Map([['test-key', key]])),
-    environment,
-    keys
-  );
+  cipher = new JournalCipher('test-key', new Map([['test-key', key]]));
+  rpc = new HostedJournalRpc(db, cipher, environment, keys);
   writeAuthorization = await bearer('calorie.read calorie.write');
   active = await qualify(principal);
 }, 30_000);
@@ -471,8 +469,23 @@ describe('isolated hosted journal SQL authority', () => {
   });
 
   it('supports typed existing journal domains and bounded derived read surfaces', async () => {
+    const owner = {
+      ...principal,
+      subject: 'google-oauth2|domain-owner',
+      appleOwnerFingerprint: '4'.repeat(64),
+    };
+    const authority = await qualify(owner, '7'.repeat(64));
+    const authorization = await bearer('calorie.read calorie.write', owner.subject);
+    const call = (name: string, args: unknown) =>
+      rpc.tool(owner, {
+        authorization,
+        epoch: authority.epoch,
+        consentRevision: authority.consentRevision,
+        tool: name,
+        args,
+      });
     for (const { kind, id, data } of fixture) {
-      const record = publicRecord(await tool('get_journal_record', { kind, id }));
+      const record = publicRecord(await call('get_journal_record', { kind, id }));
       expect(record.data).toMatchObject(
         Object.fromEntries(
           Object.entries(data).filter(
@@ -483,8 +496,8 @@ describe('isolated hosted journal SQL authority', () => {
           )
         )
       );
-      expect(await tool('get_journal_record_schema', { kind })).toMatchObject({ ok: true });
-      const list = unwrap(await tool('list_journal_records', { kind, limit: 20 })) as {
+      expect(await call('get_journal_record_schema', { kind })).toMatchObject({ ok: true });
+      const list = unwrap(await call('list_journal_records', { kind, limit: 20 })) as {
         items: { id: string }[];
       };
       expect(list.items.some((item) => item.id === id)).toBe(true);
@@ -493,7 +506,7 @@ describe('isolated hosted journal SQL authority', () => {
         Object.entries(data).filter(([key]) => key !== 'date' || kind !== 'dailyNote')
       );
       const updated = publicRecord(
-        await tool('update_journal_record', {
+        await call('update_journal_record', {
           kind,
           id,
           data: patch,
@@ -504,7 +517,7 @@ describe('isolated hosted journal SQL authority', () => {
       expect(updated.version).not.toBe(record.version);
       if (['profile', 'cycleContext', 'theme'].includes(kind)) {
         expect(
-          await tool('delete_journal_record', {
+          await call('delete_journal_record', {
             kind,
             id,
             expectedVersion: updated.version,
@@ -515,11 +528,11 @@ describe('isolated hosted journal SQL authority', () => {
         // Exercise stable create/update/delete on a new record without destroying fixture source data.
         const newId = kind === 'dailyNote' ? '2026-11-02' : crypto.randomUUID();
         const created = publicRecord(
-          await tool('create_journal_record', { kind, id: newId, data: patch, confirm: true })
+          await call('create_journal_record', { kind, id: newId, data: patch, confirm: true })
         );
         expect(
           publicRecord(
-            await tool('delete_journal_record', {
+            await call('delete_journal_record', {
               kind,
               id: newId,
               expectedVersion: created.version,
@@ -529,25 +542,509 @@ describe('isolated hosted journal SQL authority', () => {
         ).toBeNull();
       }
     }
-    expect(await tool('search_saved_foods', { q: 'Synthetic private apple' })).toMatchObject({
+    expect(await call('search_saved_foods', { q: 'Synthetic private apple' })).toMatchObject({
       ok: true,
       data: { total: 1, source: 'hosted-journal' },
     });
     expect(
-      await tool('get_daily_nutrition', { date: '2026-11-01', timezone: 'UTC' })
+      await call('get_daily_nutrition', { date: '2026-11-01', timezone: 'UTC' })
     ).toMatchObject({
       ok: true,
-      data: { totals: { calories: 300, waterMl: 200 }, source: 'hosted-journal' },
+      data: { totals: { calories: 100, waterMl: 200 }, source: 'hosted-journal' },
     });
     expect(
-      await tool('get_nutrition_history', {
+      await call('get_nutrition_history', {
         start: '2026-11-01',
         end: '2026-11-02',
         timezone: 'UTC',
       })
     ).toMatchObject({ ok: true, data: { total: 2 } });
-    expect(await tool('list_goal_cycles', {})).toMatchObject({ ok: true, data: { total: 1 } });
+    expect(await call('list_goal_cycles', {})).toMatchObject({ ok: true, data: { total: 1 } });
+  }, 30_000);
+
+  it('applies explicit hosted daily context and routine completion as replayable atomic semantic actions', async () => {
+    const owner = {
+      ...principal,
+      subject: 'google-oauth2|semantic-owner',
+      appleOwnerFingerprint: 'e'.repeat(64),
+    };
+    const authority = await qualify(owner, '2'.repeat(64));
+    const authorization = await bearer('calorie.read calorie.write', owner.subject);
+    const call = (name: string, args: unknown, token = authorization) =>
+      rpc.tool(owner, {
+        authorization: token,
+        epoch: authority.epoch,
+        consentRevision: authority.consentRevision,
+        tool: name,
+        args,
+      });
+    const daily = {
+      date: '2026-11-01',
+      timezone: 'Asia/Kolkata',
+      requestId: crypto.randomUUID(),
+      weightKilograms: 66,
+      note: '  Updated synthetic context  ',
+      cycle: { enabled: false },
+      confirm: true,
+    };
+    const readAuthorization = await bearer('calorie.read', owner.subject);
+    expect(await call('set_daily_context', daily, readAuthorization)).toMatchObject({
+      ok: false,
+      error: { code: 'insufficient_scope' },
+    });
+    expect(await call('set_daily_context', { ...daily, confirm: false })).toMatchObject({
+      ok: false,
+      error: { code: 'invalid_input' },
+    });
+    const before = unwrap(await rpc.authority(owner));
+    await db
+      .prepare(`CREATE TRIGGER reject_synthetic_context_change BEFORE INSERT ON hosted_changes
+      WHEN NEW.kind='dailyNote' AND NEW.record_id='2026-11-01' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END`)
+      .run();
+    try {
+      expect(await call('set_daily_context', daily)).toMatchObject({
+        ok: false,
+        state: 'indeterminate',
+        error: { code: 'execution_unconfirmed' },
+      });
+      expect(unwrap(await rpc.authority(owner))).toEqual(before);
+      expect(
+        unwrap(await call('get_journal_record', { kind: 'weightEntry', id: fixture[3].id }))
+      ).toMatchObject({ data: { kilograms: 65 } });
+      expect(
+        await call('get_journal_record', { kind: 'weightEntry', id: daily.requestId })
+      ).toMatchObject({ ok: false, error: { code: 'not_found' } });
+      expect(unwrap(await call('get_journal_record', { kind: 'cycleContext' }))).toMatchObject({
+        data: { enabled: true },
+      });
+    } finally {
+      await db.prepare('DROP TRIGGER reject_synthetic_context_change').run();
+    }
+    const result = await call('set_daily_context', daily);
+    expect(result).toMatchObject({
+      ok: true,
+      state: 'applied',
+      data: {
+        date: daily.date,
+        timezone: daily.timezone,
+        weight: { id: daily.requestId, data: { kilograms: 66, date: '2026-10-31T18:30:00Z' } },
+        note: { data: { text: 'Updated synthetic context' } },
+        cycle: { data: { enabled: false, latestPeriodStart: null, typicalCycleDays: null } },
+      },
+    });
+    expect(await call('set_daily_context', daily)).toEqual(result);
+    expect(await call('set_daily_context', { ...daily, weightKilograms: 67 })).toMatchObject({
+      ok: false,
+      error: { code: 'conflict' },
+    });
+    const changes = unwrap(
+      await rpc.changes(owner, {
+        epoch: authority.epoch,
+        nativeRevision: authority.nativeRevision,
+        cursor: before.sequence,
+        limit: 20,
+      })
+    );
+    expect(changes.changes.map(({ record }) => record.kind).sort()).toEqual([
+      'cycleContext',
+      'dailyNote',
+      'weightEntry',
+      'weightEntry',
+    ]);
+    expect(
+      changes.changes.find(({ record }) => record.id === fixture[3].id)?.record.payload
+    ).toBeNull();
+    expect(changes.nextCursor).toBe(before.sequence + 4);
+    const clear = { ...daily, requestId: crypto.randomUUID(), weightKilograms: null, note: '   ' };
+    expect(await call('set_daily_context', clear)).toMatchObject({
+      ok: true,
+      data: { weight: null, note: null },
+    });
+    expect(
+      unwrap(await call('get_journal_record', { kind: 'weightEntry', id: daily.requestId }))
+    ).toMatchObject({ data: null });
+    expect(
+      unwrap(await call('get_journal_record', { kind: 'dailyNote', id: daily.date }))
+    ).toMatchObject({ data: null });
+    const set = {
+      routineId: fixture[4].id,
+      date: '2026-11-02',
+      timezone: 'Asia/Kolkata',
+      completed: true,
+      confirm: true,
+    };
+    const one = { ...set, requestId: crypto.randomUUID() };
+    const two = { ...set, requestId: crypto.randomUUID() };
+    const both = await Promise.all([
+      call('set_routine_check_in', one),
+      call('set_routine_check_in', two),
+    ]);
+    expect(both[0]).toMatchObject({ ok: true, state: 'applied', data: { completed: true } });
+    expect(both[1]).toEqual(both[0]);
+    expect(await call('set_routine_check_in', one)).toEqual(both[0]);
+    const list = unwrap(await call('list_journal_records', { kind: 'checkIn', limit: 20 })) as {
+      items: { id: string }[];
+    };
+    expect(list.items).toHaveLength(2);
+    expect(
+      await call('set_routine_check_in', {
+        ...set,
+        requestId: crypto.randomUUID(),
+        completed: false,
+      })
+    ).toMatchObject({ ok: true, data: { completed: false, checkIn: null } });
+    const after = unwrap(await call('list_journal_records', { kind: 'checkIn', limit: 20 })) as {
+      items: { id: string }[];
+    };
+    expect(after.items.map((item) => item.id)).toEqual([fixture[5].id]);
+  }, 30_000);
+
+  it('matches native target, score, timing and fasting semantics across encrypted journal reads', async () => {
+    const owner = {
+      ...principal,
+      subject: 'google-oauth2|summary-owner',
+      appleOwnerFingerprint: '5'.repeat(64),
+    };
+    const authority = await qualify(owner, '4'.repeat(64));
+    const authorization = await bearer('calorie.read calorie.write', owner.subject);
+    const call = (name: string, args: unknown) =>
+      rpc.tool(owner, {
+        authorization,
+        epoch: authority.epoch,
+        consentRevision: authority.consentRevision,
+        tool: name,
+        args,
+      });
+    const profile = unwrap(await call('get_journal_record', { kind: 'profile' })) as {
+      version: string;
+    };
+    expect(
+      await call('update_journal_record', {
+        kind: 'profile',
+        expectedVersion: profile.version,
+        confirm: true,
+        data: {
+          manualMacroTargets: { calories: 100, protein: 4, carbohydrates: 20, fat: 1, fibre: 2 },
+          wakeTime: '06:30',
+          sleepHours: 8,
+          fastingThresholdHours: 14,
+        },
+      })
+    ).toMatchObject({ ok: true });
+    const goal = unwrap(
+      await call('get_journal_record', { kind: 'goalCycle', id: fixture[6].id })
+    ) as { version: string };
+    expect(
+      await call('update_journal_record', {
+        kind: 'goalCycle',
+        id: fixture[6].id,
+        expectedVersion: goal.version,
+        confirm: true,
+        data: { calorieRange: [100, 150], proteinRange: [4, 6] },
+      })
+    ).toMatchObject({ ok: true });
+    const prior = { ...fixture[1].data, timestamp: '2026-10-31T12:00:00Z' };
+    expect(
+      await call('create_journal_record', {
+        kind: 'foodEntry',
+        id: crypto.randomUUID(),
+        data: prior,
+        confirm: true,
+      })
+    ).toMatchObject({ ok: true });
+    const day = { date: '2026-11-01', timezone: 'Asia/Kolkata' };
+    const summary = await call('get_daily_nutrition', day);
+    expect(summary).toMatchObject({
+      ok: true,
+      state: 'read',
+      data: {
+        totals: { calories: 100, proteinG: 4, carbsG: 20, fatG: 1, fibreG: 2, waterMl: 200 },
+        targetExplanation: {
+          target: { calories: 100, protein: 4, carbohydrates: 20, fat: 1, fibre: 2 },
+          isEstimate: false,
+        },
+        dailyScoreTargets: {
+          calorieRange: [100, 150],
+          calorieTarget: 100,
+          proteinTarget: 4,
+          fibreTarget: 2,
+        },
+        dailyScore: {
+          score: 100,
+          calorieFactor: 1,
+          proteinFactor: 1,
+          fibreFactor: 1,
+          fallbackCount: 0,
+        },
+        fasting: {
+          thresholdHours: 14,
+          completed: [
+            { startAt: Date.parse(prior.timestamp), endAt: Date.parse(stamp), durationHours: 17.5 },
+          ],
+        },
+        guidance: expect.arrayContaining([
+          {
+            id: 'sleep',
+            title: 'Wind-down meal',
+            timing: 'Finish a larger meal 2–3 hours before sleep',
+            explanation:
+              'Using your 22:00 bedtime preference. This is a comfort estimate, not a medical rule.',
+          },
+          expect.objectContaining({ id: 'fast', timing: 'Your reporting threshold is 14 hours' }),
+        ]),
+      },
+    });
+    const saved = unwrap(await call('get_journal_record', { kind: 'food', id: foodId })) as {
+      version: string;
+    };
+    expect(
+      await call('update_journal_record', {
+        kind: 'food',
+        id: foodId,
+        expectedVersion: saved.version,
+        confirm: true,
+        data: { nutrients: { calories: 250, protein: 4, carbohydrates: 20, fat: 1, fibre: 2 } },
+      })
+    ).toMatchObject({ ok: true });
+    expect(await call('get_daily_nutrition', day)).toMatchObject({
+      ok: true,
+      data: {
+        totals: { calories: 100 },
+        dailyScore: { score: 50, calorieFactor: 0, fallbackCount: 0, nutrients: { calories: 250 } },
+      },
+    });
+    const edited = unwrap(await call('get_journal_record', { kind: 'food', id: foodId })) as {
+      version: string;
+    };
+    expect(
+      await call('update_journal_record', {
+        kind: 'food',
+        id: foodId,
+        expectedVersion: edited.version,
+        confirm: true,
+        data: { isArchived: true },
+      })
+    ).toMatchObject({ ok: true });
+    expect(await call('get_daily_nutrition', day)).toMatchObject({
+      ok: true,
+      data: { dailyScore: { score: 100, fallbackCount: 1, nutrients: { calories: 100 } } },
+    });
+    expect(await call('search_saved_foods', { q: food.name, status: 'active' })).toMatchObject({
+      ok: true,
+      data: { total: 0, items: [] },
+    });
+    expect(await call('search_saved_foods', { q: food.name, status: 'archived' })).toMatchObject({
+      ok: true,
+      data: { total: 1, items: [{ id: foodId }] },
+    });
+    const currentProfile = unwrap(await call('get_journal_record', { kind: 'profile' })) as {
+      version: string;
+    };
+    expect(
+      await call('update_journal_record', {
+        kind: 'profile',
+        expectedVersion: currentProfile.version,
+        confirm: true,
+        data: {
+          manualMacroTargets: null,
+          age: 30,
+          heightCentimetres: 175,
+          weightKilograms: 72,
+          equationProfile: 'Mifflin–St Jeor (+5 constant)',
+        },
+      })
+    ).toMatchObject({ ok: true });
+    expect(await call('get_daily_nutrition', day)).toMatchObject({
+      ok: true,
+      data: {
+        targetExplanation: {
+          target: {
+            calories: 2586.5625,
+            protein: 161.66015625,
+            carbohydrates: 290.98828125,
+            fat: 86.21875,
+            fibre: 28,
+          },
+          title: 'Estimated daily targets',
+          isEstimate: true,
+          detail:
+            'Mifflin–St Jeor: resting energy 1,669 × 1.55 activity, then +0 kcal for maintain. This is an estimate, not medical advice.',
+        },
+      },
+    });
+    expect(
+      await call('get_nutrition_history', {
+        start: '2026-10-31',
+        end: '2026-11-02',
+        timezone: day.timezone,
+        offset: 1,
+        limit: 1,
+      })
+    ).toMatchObject({
+      ok: true,
+      data: {
+        total: 3,
+        nextOffset: 2,
+        items: [{ date: day.date, calories: 100, fatG: 1, waterMl: 200 }],
+      },
+    });
+    // Havana's local midnight repeats at the DST transition. Both UTC instants
+    // belong to November 1 and must contribute to the same native day.
+    expect(
+      await call('create_journal_record', {
+        kind: 'waterEntry',
+        id: crypto.randomUUID(),
+        confirm: true,
+        data: { timestamp: '2026-11-01T04:30:00Z', millilitres: 75 },
+      })
+    ).toMatchObject({ ok: true });
+    expect(
+      await call('get_daily_nutrition', { date: '2026-11-01', timezone: 'America/Havana' })
+    ).toMatchObject({ ok: true, data: { totals: { waterMl: 275 } } });
+    expect(
+      await call('get_nutrition_history', {
+        start: '2026-11-01',
+        end: '2026-11-01',
+        timezone: 'America/Havana',
+      })
+    ).toMatchObject({ ok: true, data: { items: [{ date: '2026-11-01', waterMl: 275 }] } });
+  }, 30_000);
+
+  it('streams past the old 6,000-row cap without retaining previous pages', async () => {
+    const count = 6020;
+    let cursor = 0;
+    const store = {
+      scanPage(_owner: unknown, after: { kind: string; id: string }) {
+        expect(after.id).toBe(cursor ? String(cursor).padStart(5, '0') : '');
+        const page = Array.from({ length: Math.min(200, count - cursor) }, (_, index) => ({
+          kind: 'waterEntry',
+          id: String(cursor + index + 1).padStart(5, '0'),
+          version: 'synthetic',
+          modifiedAt: 1,
+          payload: JSON.stringify({ timestamp: stamp, millilitres: 50 }),
+        }));
+        cursor += page.length;
+        return page;
+      },
+    };
+    const context = { store, owner: {} } as unknown as Parameters<typeof scanRecords>[0];
+    let seen = 0;
+    for await (const record of scanRecords(context, ['waterEntry'])) {
+      seen += 1;
+      expect(record.id).toBe(String(seen).padStart(5, '0'));
+    }
+    expect(seen).toBe(count);
   });
+
+  it('reads a single day and paginated history from a journal beyond the former full-scan byte cap', async () => {
+    const owner = {
+      ...principal,
+      subject: 'google-oauth2|large-journal',
+      appleOwnerFingerprint: '6'.repeat(64),
+    };
+    const authority = await qualify(owner, '6'.repeat(64));
+    const start = performance.now();
+    const total = 100;
+    // Bulk seed the real encrypted ledger projection/change feed for this read-scale
+    // test. The native and MCP write APIs are exercised by the separate CAS tests.
+    const ownerId = await ownerKey('calorie', owner);
+    let rawBytes = 0;
+    for (let offset = 0; offset < total; offset += 10) {
+      const rows = await Promise.all(
+        Array.from({ length: Math.min(10, total - offset) }, async (_, index) => {
+          const id = crypto.randomUUID(),
+            version = crypto.randomUUID();
+          const modifiedAt = Date.parse(stamp),
+            sequence = authority.sequence + offset + index + 1;
+          const payload = JSON.stringify({
+            id: id.toUpperCase(),
+            recordType: 'waterEntry',
+            timestamp: `2026-10-${String(((offset + index) % 30) + 1).padStart(2, '0')}T00:00:00Z`,
+            millilitres: 50,
+            futureNativeField: 'x'.repeat(90000),
+          });
+          rawBytes += new TextEncoder().encode(payload).length;
+          const context = [
+            'record',
+            ownerId,
+            authority.epoch,
+            'waterEntry',
+            id,
+            version,
+            modifiedAt,
+            sequence,
+            sequence,
+          ];
+          const sealed = await cipher.seal(payload, context);
+          const digest = await cipher.seal(await sha256(payload), [...context, 'manifest']);
+          const values = [
+            ownerId,
+            'waterEntry',
+            id,
+            version,
+            modifiedAt,
+            sequence,
+            sequence,
+            sealed,
+          ] as const;
+          return [
+            db
+              .prepare(
+                `INSERT INTO hosted_records(owner_id,kind,record_id,version,modified_at,sequence,batch_end,sealed,digest_sealed) VALUES (?,?,?,?,?,?,?,?,?)`
+              )
+              .bind(...values, digest),
+            db
+              .prepare(
+                `INSERT INTO hosted_changes(owner_id,kind,record_id,version,modified_at,sequence,batch_end,sealed) VALUES (?,?,?,?,?,?,?,?)`
+              )
+              .bind(...values),
+          ];
+        })
+      );
+      await db.batch(rows.flat());
+    }
+    await db
+      .prepare(
+        'UPDATE hosted_authorities SET sequence=sequence+?,record_count=record_count+? WHERE owner_id=?'
+      )
+      .bind(total, total, ownerId)
+      .run();
+    expect(rawBytes).toBeGreaterThan(8_000_000);
+    const authorization = await bearer('calorie.read', owner.subject);
+    const call = (name: string, args: unknown) =>
+      rpc.tool(owner, {
+        authorization,
+        epoch: authority.epoch,
+        consentRevision: authority.consentRevision,
+        tool: name,
+        args,
+      });
+    const readStart = performance.now();
+    expect(
+      await call('get_daily_nutrition', { date: '2026-11-01', timezone: 'UTC' })
+    ).toMatchObject({ ok: true, data: { totals: { calories: 100, waterMl: 200, fatG: 1 } } });
+    const dailyMs = performance.now() - readStart;
+    const historyStart = performance.now();
+    expect(
+      await call('get_nutrition_history', {
+        start: '2026-10-31',
+        end: '2026-11-02',
+        timezone: 'UTC',
+        offset: 1,
+        limit: 1,
+      })
+    ).toMatchObject({
+      ok: true,
+      data: {
+        items: [{ date: '2026-11-01', calories: 100, waterMl: 200, fatG: 1 }],
+        total: 3,
+        nextOffset: 2,
+      },
+    });
+    console.log(
+      `Large synthetic hosted ledger: ${total} additional encrypted records / ${rawBytes} raw bytes, seed ${Math.round(readStart - start)}ms, daily ${Math.round(dailyMs)}ms, history ${Math.round(performance.now() - historyStart)}ms.`
+    );
+  }, 120_000);
 
   it('keeps native CAS batches atomic, preserves exact payload and handles concurrent writers', async () => {
     const current = publicRecord(await tool('get_journal_record', { kind: 'food', id: foodId }));

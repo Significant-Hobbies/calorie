@@ -159,6 +159,8 @@ export class HostedJournalRpc {
         'update_journal_record',
         'delete_journal_record',
         'log_saved_food',
+        'set_daily_context',
+        'set_routine_check_in',
       ].includes(input?.tool ?? '');
       const safe = safeError(error, uncertain);
       return {
