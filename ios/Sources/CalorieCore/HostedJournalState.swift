@@ -142,6 +142,9 @@ public struct HostedJournalState: Codable, Equatable, Sendable {
     public var ownerFingerprint: String
     /// Exact local signing identity which owns this replica. Older envelopes may omit it.
     public var deviceID: String?
+    /// A replica recovering remote contents has not rebuilt its local document.
+    /// Preserve that fact through staging warnings and local signer retirement.
+    public var recoveryRebuildPending: Bool?
     public var epoch: String?
     public var mcpAllowed: Bool?
     public var consentRevision: Int64?
@@ -160,11 +163,21 @@ public struct HostedJournalState: Codable, Equatable, Sendable {
         self.ownerFingerprint = ownerFingerprint
     }
 
+    public var requiresRecoveryRebuild: Bool {
+        if phase == .recovering || recoveryRebuildPending == true { return true }
+        // Legacy envelopes could already have been staged or retired while
+        // recovering. With no original snapshot or unsynced local intents,
+        // reconstruct from the authoritative records rather than skip them.
+        guard recoveryRebuildPending == nil, migration == nil, recoveryDocument != nil else { return false }
+        return phase == .staging || (phase == .retired && outbox.isEmpty)
+    }
+
     public var isValid: Bool {
         guard ownerFingerprint.count == 64, ownerFingerprint.allSatisfy({ "0123456789abcdef".contains($0) }),
               (0...9_007_199_254_740_991).contains(cursor), records.count <= 20_000,
               records.allSatisfy({ $0.key == $0.value.record.key && $0.value.record.validVersion && $0.value.sequence > 0 }),
               Set(outbox.map(\.requestId)).count == outbox.count else { return false }
+        if recoveryRebuildPending == true && phase == .active { return false }
         if let deviceID {
             guard deviceID.count == 64, deviceID.allSatisfy({ "0123456789abcdef".contains($0) }) else { return false }
         }

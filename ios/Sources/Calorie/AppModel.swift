@@ -603,6 +603,7 @@ final class AppModel {
         defer { releaseLocalWrite() }
         guard hostedState == nil, generation == storeGeneration else { return true }
         var recovery = HostedJournalState(phase: .recovering, ownerFingerprint: fingerprint)
+        recovery.recoveryRebuildPending = true
         recovery.recoveryDocument = document
         try await saveHosted(recovery, document: document)
         needsCloudConfirmation = false
@@ -1472,7 +1473,10 @@ final class AppModel {
             let markerExists = try await hostedFence.markerExists(expected: fingerprint)
             try validateHostedConnection(fingerprint: fingerprint, generation: generation)
             state = HostedJournalState(phase: recovering || markerExists ? .recovering : .preparing, ownerFingerprint: fingerprint)
-            if state.phase == .recovering { state.recoveryDocument = document }
+            if state.phase == .recovering {
+                state.recoveryRebuildPending = true
+                state.recoveryDocument = document
+            }
         }
         state.deviceID = deviceID
         // A failed marker creation leaves the durable lock and exact pending
@@ -1546,7 +1550,8 @@ final class AppModel {
             try await resumeActiveHosted(state, authority: authority)
         case .staging:
             guard state.phase != .active && state.phase != .retired else { throw HostedJournalError.invalidResponse }
-            let recoveringWithoutSnapshot = state.phase == .recovering && state.migration == nil
+            let recoveringWithoutSnapshot = state.requiresRecoveryRebuild && state.migration == nil
+            if recoveringWithoutSnapshot { state.recoveryRebuildPending = true }
             state.phase = .staging
             try await saveHosted(state, document: document)
             if recoveringWithoutSnapshot {
@@ -1568,11 +1573,15 @@ final class AppModel {
             state.cursor = migration.stagedSequence
             state.migration = nil
             state.phase = .active
-        } else if state.phase != .active && state.phase != .retired {
+            state.recoveryRebuildPending = false
+        } else if state.requiresRecoveryRebuild || (state.phase != .active && state.phase != .retired) {
+            guard state.outbox.isEmpty else { throw HostedJournalError.invalidResponse }
             state.phase = .recovering
+            state.recoveryRebuildPending = true
             state.recoveryDocument = state.recoveryDocument ?? document
         } else {
             state.phase = .active
+            state.recoveryRebuildPending = false
         }
         var next = document
         next.syncState = .pending
@@ -1583,6 +1592,7 @@ final class AppModel {
     }
 
     private func prepareHostedSnapshot(_ state: HostedJournalState, generation: UUID) async throws {
+        guard !state.requiresRecoveryRebuild else { throw HostedJournalError.confirmationRequired }
         guard let hostedFence else { throw HostedJournalError.serviceUnavailable }
         let frozen = try await hostedFence.snapshot(expected: state.ownerFingerprint)
         try await checkHostedOwner(state, generation: generation)
@@ -1679,6 +1689,7 @@ final class AppModel {
             let authority: HostedJournalAuthority
             if existing.state == .cancelled { authority = existing }
             else {
+                try await checkHostedOwner(state, generation: generation)
                 let response = try await hostedClient.request(.abort, payload: CalorieHostedWire.encode(CalorieHostedWire.Epoch(epoch: epoch)), confirmed: true)
                 authority = try CalorieHostedWire.decode(HostedJournalAuthority.self, from: response)
             }
@@ -1888,6 +1899,7 @@ final class AppModel {
         await acquireLocalWrite()
         defer { releaseLocalWrite() }
         guard generation == storeGeneration, var state = hostedState, state.epoch == epoch else { return }
+        if state.requiresRecoveryRebuild { state.recoveryRebuildPending = true }
         state.phase = .retired
         try await saveHosted(state, document: document)
     }
@@ -1925,8 +1937,10 @@ final class AppModel {
         }
         state.cursor = page.nextCursor
         if state.phase == .recovering, !page.hasMore {
+            guard state.outbox.isEmpty else { throw HostedJournalError.invalidResponse }
             next = try rebuildHostedDocument(state: state)
             state.phase = .active
+            state.recoveryRebuildPending = false
         }
         next.syncState = state.outbox.first?.conflict == true ? .conflict : state.outbox.isEmpty && !page.hasMore ? .synced : .pending
         if next.syncState == .synced { next.lastSyncedAt = .now }

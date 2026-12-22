@@ -47,6 +47,8 @@ private actor HostedTransportFixture: CalorieHostedTransport {
     private var preflightError: HostedJournalError?
     private var loseFinishAck = false
     private(set) var finishCalls = 0
+    private(set) var abortCalls = 0
+    private var onNextAuthority: (@Sendable () async -> Void)?
     private var active = false
     private var frozen = false
     private var cancelled = false
@@ -77,6 +79,8 @@ private actor HostedTransportFixture: CalorieHostedTransport {
     func failNextPreflight(_ error: HostedJournalError) { preflightError = error }
     func loseNextFinishAcknowledgement() { loseFinishAck = true }
     func replaceSignerForTest() { deviceID = String(repeating: "e", count: 64) }
+    func seedRemoteStagingForRecovery() { remoteEnrolled = true; identity = .enrolled }
+    func beforeNextAuthority(_ action: @escaping @Sendable () async -> Void) { onNextAuthority = action }
     func enroll(ticket: String, confirmed: Bool, beforeFinish: (@Sendable (String) async throws -> Void)?) async throws -> HostedJournalAuthority {
         guard confirmed, ticket.count == 64 else { throw HostedJournalError.invalidTicket }
         if let error = preflightError { preflightError = nil; throw error }
@@ -97,7 +101,9 @@ private actor HostedTransportFixture: CalorieHostedTransport {
         identity = .enrolled
         let data = try JSONSerialization.data(withJSONObject: ["epoch": epoch, "state": cancelled ? "cancelled" : frozen ? "frozen" : active ? "active" : "staging", "sequence": frozen ? frozenSequence : changes.count,
                                                                "consentRevision": consentRevision, "mcpAllowed": mcpAllowed, "nativeAllowed": !frozen && !cancelled, "nativeRevision": frozen || cancelled ? 2 : 1])
-        return try CalorieHostedWire.decode(HostedJournalAuthority.self, from: data)
+        let result = try CalorieHostedWire.decode(HostedJournalAuthority.self, from: data)
+        if let action = onNextAuthority { onNextAuthority = nil; await action() }
+        return result
     }
 
     func forgetRetiredEnrollment(confirmed: Bool) async throws { identity = .notEnrolled }
@@ -127,6 +133,7 @@ private actor HostedTransportFixture: CalorieHostedTransport {
         case .abort:
             let request = try CalorieHostedWire.decode(CalorieHostedWire.Epoch.self, from: payload)
             guard confirmed, !active, !frozen, request.epoch == epoch else { throw HostedJournalError.invalidPayload }
+            abortCalls += 1
             cancelled = true
             mcpAllowed = false
             consentRevision += 1
@@ -320,6 +327,14 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertNil(native.hostedState?.epoch)
         let markerBefore = await source.marker
         XCTAssertTrue(markerBefore)
+        await client.beforeNextAuthority { await native.setCloudAccess(false) }
+        await native.cancelHostedSetup(confirmed: true)
+        let staleAbortCalls = await client.abortCalls
+        let retainedMarker = await source.marker
+        XCTAssertEqual(staleAbortCalls, 0)
+        XCTAssertTrue(retainedMarker)
+        XCTAssertEqual(native.hostedState?.phase, .preparing)
+        native.setCloudAccess(true)
         await native.cancelHostedSetup(confirmed: true)
         XCTAssertNil(native.hostedState)
         let markerAfter = await source.marker
@@ -330,6 +345,88 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertEqual(native.document.foodEntries, initial.foodEntries)
         let saved = await native.saveFood(Food(name: "After verified cancellation", servingName: "portion", nutrients: .zero))
         XCTAssertTrue(saved)
+    }
+
+    func testRecoveryWithoutOriginalStagingSnapshotCannotBypassProtectionOnRepeatedResume() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
+        let source = HostedSourceFixture(marker: true)
+        let client = HostedTransportFixture(store: store, source: source)
+        await client.seedRemoteStagingForRecovery()
+        let mirror = HostedMirrorFixture()
+        let first = model(store: store, source: source, client: client, mirror: mirror)
+        await first.load(restoringCloud: true)
+        XCTAssertEqual(first.hostedState?.phase, .recovering)
+        await first.connectHosted(ticket: "", confirmed: true)
+        XCTAssertEqual(first.hostedState?.phase, .staging)
+        XCTAssertTrue(first.hostedState?.recoveryRebuildPending == true)
+        XCTAssertNil(first.hostedState?.migration)
+        await first.connectHosted(ticket: "", confirmed: true)
+        XCTAssertNil(first.hostedState?.migration)
+        // Older builds could persist .staging without the new flag. The
+        // preserved recovery document identifies this as a recovered stage.
+        var legacy = try await store.loadEnvelope()
+        legacy.hosted?.recoveryRebuildPending = nil
+        try await store.saveEnvelope(legacy)
+        let restored = model(store: store, source: source, client: client, mirror: mirror)
+        await restored.load()
+        await restored.connectHosted(ticket: "", confirmed: true)
+        XCTAssertEqual(restored.hostedState?.phase, .staging)
+        XCTAssertTrue(restored.hostedState?.recoveryRebuildPending == true)
+        XCTAssertNil(restored.hostedState?.migration)
+        let calls = await client.stageCalls
+        let marker = await source.marker
+        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(marker)
+    }
+
+    func testRetiredPartialRecoveryRebuildsAllDownloadedRecordsAfterSignerReplacement() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
+        var initial = CalorieDocument.sample
+        initial.syncState = .synced
+        try await store.save(initial)
+        let source = HostedSourceFixture()
+        let client = HostedTransportFixture(store: store, source: source)
+        let mirror = HostedMirrorFixture()
+        let first = model(store: store, source: source, client: client, mirror: mirror)
+        await first.load()
+        await first.connectHosted(ticket: String(repeating: "c", count: 64), confirmed: true)
+        await first.connectHosted(ticket: "", confirmed: true)
+        first.setMCPRenewalForegroundActive(false)
+        while first.isSyncing { await Task.yield() }
+        let active = try XCTUnwrap(first.hostedState)
+        let firstRecord = try XCTUnwrap(active.records.values.min { $0.sequence < $1.sequence })
+        let stale = CalorieDocument.starter
+        var partial = HostedJournalState(phase: .recovering, ownerFingerprint: active.ownerFingerprint)
+        partial.epoch = active.epoch
+        partial.deviceID = active.deviceID
+        partial.recoveryDocument = stale
+        partial.cursor = firstRecord.sequence
+        partial.records = [firstRecord.record.key: firstRecord]
+        try await store.saveEnvelope(CalorieJournalEnvelope(document: stale, hosted: partial))
+        await client.replaceSignerForTest()
+        let recovering = model(store: store, source: source, client: client, mirror: mirror)
+        await recovering.load()
+        await recovering.syncNow()
+        XCTAssertEqual(recovering.hostedState?.phase, .retired)
+        XCTAssertTrue(recovering.hostedState?.recoveryRebuildPending == true)
+        XCTAssertEqual(recovering.hostedState?.cursor, partial.cursor)
+        XCTAssertEqual(recovering.hostedState?.records, partial.records)
+        await recovering.resetHostedKeyForRecovery(confirmed: true)
+        await recovering.connectHosted(ticket: String(repeating: "f", count: 64), confirmed: true)
+        for _ in 0..<100 where recovering.hostedState?.phase != .active || recovering.isSyncing {
+            await recovering.syncNow()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(recovering.hostedState?.phase, .active, recovering.hostedNotice ?? "Recovery did not finish")
+        XCTAssertTrue(recovering.hostedState?.recoveryRebuildPending == false)
+        XCTAssertEqual(Set(recovering.document.foods.map(\.id)), Set(initial.foods.map(\.id)))
+        XCTAssertEqual(Set(recovering.document.foodEntries.map(\.id)), Set(initial.foodEntries.map(\.id)))
+        XCTAssertEqual(recovering.hostedState?.records.count, active.records.count)
+        XCTAssertEqual(recovering.hostedState?.outbox.count, 0)
     }
 
     func testVerifiedLocalSignerChangeRetiresReplicaWithoutLosingPendingEdit() async throws {
