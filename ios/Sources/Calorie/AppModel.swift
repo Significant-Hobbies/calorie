@@ -1424,8 +1424,9 @@ final class AppModel {
         return [.preparing, .staging, .recovering, .retired].contains(state.phase)
     }
 
-    /// The explicit local opt-in records a durable migration lock before the
-    /// marker or enrollment request. No legacy source write runs during it.
+    /// Keep source edits excluded in memory during preflight. Persist the
+    /// source-write fence only after the SDK verifies the ticket and Apple pin,
+    /// before it can finish the remote enrollment.
     func connectHosted(ticket: String, confirmed: Bool) async {
         guard confirmed, canConnectHosted, let hostedFence else { return }
         hostedBusy = true
@@ -1434,8 +1435,17 @@ final class AppModel {
         let generation = storeGeneration
         defer { hostedBusy = false }
         do {
-            let state = try await prepareHostedConnection(fence: hostedFence, generation: generation)
-            let authority = try await enrollOrResumeHosted(ticket: ticket)
+            let fingerprint = try await hostedFence.verifiedFingerprint()
+            try validateHostedConnection(fingerprint: fingerprint, generation: generation)
+            let beforeFinish: @Sendable (String) async throws -> Void = { [self] deviceID in
+                _ = try await fenceHostedConnection(deviceID: deviceID, fingerprint: fingerprint,
+                                                    generation: generation, recovering: false, replacingSigner: true)
+            }
+            let authority = try await enrollOrResumeHosted(ticket: ticket, beforeFinish: beforeFinish)
+            guard authority.isValid, authority.nativeAllowed, authority.state == .active || authority.state == .staging else { throw HostedJournalError.invalidResponse }
+            guard let deviceID = try await hostedClient.localDeviceID() else { throw HostedJournalError.enrollmentRequired }
+            let state = try await fenceHostedConnection(deviceID: deviceID, fingerprint: fingerprint,
+                                                        generation: generation, recovering: true, replacingSigner: false)
             try await acceptHostedAuthority(authority, current: state, generation: generation)
         } catch {
             hostedNotice = error.localizedDescription
@@ -1443,37 +1453,92 @@ final class AppModel {
         if hostedState?.phase == .active || hostedState?.phase == .recovering { Task { await syncNow() } }
     }
 
-    private func prepareHostedConnection(fence: any CalorieHostedSource, generation: UUID) async throws -> HostedJournalState {
-        let fingerprint = try await fence.verifiedFingerprint()
-        if hostedState == nil {
-            var preparing = HostedJournalState(phase: .preparing, ownerFingerprint: fingerprint)
-            if try await fence.markerExists(expected: fingerprint) {
-                preparing.phase = .recovering
-                preparing.recoveryDocument = document
-            }
-            try await saveHosted(preparing, document: document)
+    private func validateHostedConnection(fingerprint: String, generation: UUID) throws {
+        guard hostedBusy, cloudAccessEnabled, mcpRenewalForegroundActive, generation == storeGeneration,
+              hostedState?.ownerFingerprint == nil || hostedState?.ownerFingerprint == fingerprint else {
+            throw HostedJournalError.accountMismatch
         }
-        guard let state = hostedState, state.ownerFingerprint == fingerprint else { throw HostedJournalError.accountMismatch }
+    }
+
+    private func fenceHostedConnection(deviceID: String, fingerprint: String, generation: UUID,
+                                       recovering: Bool, replacingSigner: Bool) async throws -> HostedJournalState {
+        guard let hostedFence, try await hostedFence.verifiedFingerprint() == fingerprint else { throw HostedJournalError.accountMismatch }
+        try validateHostedConnection(fingerprint: fingerprint, generation: generation)
+        var state: HostedJournalState
+        if let existing = hostedState {
+            guard replacingSigner || existing.deviceID == nil || existing.deviceID == deviceID else { throw HostedJournalError.accountMismatch }
+            state = existing
+        } else {
+            let markerExists = try await hostedFence.markerExists(expected: fingerprint)
+            try validateHostedConnection(fingerprint: fingerprint, generation: generation)
+            state = HostedJournalState(phase: recovering || markerExists ? .recovering : .preparing, ownerFingerprint: fingerprint)
+            if state.phase == .recovering { state.recoveryDocument = document }
+        }
+        state.deviceID = deviceID
+        // A failed marker creation leaves the durable lock and exact pending
+        // signer intact. A retry can finish it, but never reopen old writers.
+        if state != hostedState { try await saveHosted(state, document: document) }
         try await checkHostedOwner(state, generation: generation)
-        if state.phase == .preparing { try await fence.create(expected: fingerprint) }
+        try await hostedFence.create(expected: fingerprint)
+        try await checkHostedOwner(state, generation: generation)
         return state
     }
 
-    private func enrollOrResumeHosted(ticket: String) async throws -> HostedJournalAuthority {
+    private func enrollOrResumeHosted(ticket: String, beforeFinish: @escaping @Sendable (String) async throws -> Void) async throws -> HostedJournalAuthority {
         switch try await hostedClient.localIdentityStatus() {
         case .notEnrolled:
-            return try await hostedClient.enroll(ticket: ticket, confirmed: true)
-        case .enrolled, .pendingEnrollment:
+            return try await hostedClient.enroll(ticket: ticket, confirmed: true, beforeFinish: beforeFinish)
+        case .enrolled:
             return try await hostedClient.authority()
+        case .pendingEnrollment:
+            return try await resumePendingHosted(ticket: ticket, beforeFinish: beforeFinish)
         case .disabled:
             try await hostedClient.forgetRetiredEnrollment(confirmed: true)
-            return try await hostedClient.enroll(ticket: ticket, confirmed: true)
+            return try await hostedClient.enroll(ticket: ticket, confirmed: true, beforeFinish: beforeFinish)
         }
+    }
+
+    private func resumePendingHosted(ticket: String, beforeFinish: @escaping @Sendable (String) async throws -> Void) async throws -> HostedJournalAuthority {
+        // Resolve a possibly committed, lost finish acknowledgement first.
+        // A busy pending proof can retry only its original ticket: the SDK
+        // checks the persisted ticket digest and reruns the idempotent fence.
+        do { return try await hostedClient.authority() }
+        catch HostedJournalError.server(code: "busy", status: _), HostedJournalError.enrollmentPending {
+            return try await hostedClient.enroll(ticket: ticket, confirmed: true, beforeFinish: beforeFinish)
+        } catch HostedJournalError.server(code: "invalid_device", status: _) {
+            try await hostedClient.forgetRetiredEnrollment(confirmed: true)
+            return try await hostedClient.enroll(ticket: ticket, confirmed: true, beforeFinish: beforeFinish)
+        }
+    }
+
+    @discardableResult
+    private func requireHostedSigner(_ state: HostedJournalState) async throws -> String {
+        guard let signer = try await hostedClient.localDeviceID(), state.deviceID == nil || state.deviceID == signer else {
+            throw HostedJournalError.accountMismatch
+        }
+        return signer
+    }
+
+    func resetHostedKeyForRecovery(confirmed: Bool) async {
+        guard confirmed, canConnectHosted, var state = hostedState else { return }
+        hostedBusy = true
+        defer { hostedBusy = false }
+        invalidateSyncPasses()
+        let generation = storeGeneration
+        do {
+            try await checkHostedOwner(state, generation: generation)
+            try await hostedClient.resetLocalKeyForRecovery(confirmed: true)
+            try await checkHostedOwner(state, generation: generation)
+            state.deviceID = nil
+            try await saveHosted(state, document: document)
+            hostedNotice = "This device key was reset. Request a new hosted setup or recovery code from ChatGPT. Your journal and source lock are preserved."
+        } catch { hostedNotice = error.localizedDescription }
     }
 
     private func acceptHostedAuthority(_ authority: HostedJournalAuthority, current: HostedJournalState, generation: UUID) async throws {
         var state = current
         try await checkHostedOwner(state, generation: generation)
+        try await requireHostedSigner(state)
         guard authority.isValid, authority.nativeAllowed,
               state.epoch == nil || state.epoch == authority.epoch else { throw HostedJournalError.accountMismatch }
         state.epoch = authority.epoch
@@ -1602,7 +1667,10 @@ final class AppModel {
               state.phase == .staging || state.phase == .preparing, let hostedFence else { return }
         hostedBusy = true
         defer { hostedBusy = false }
+        let generation = storeGeneration
         do {
+            try await checkHostedOwner(state, generation: generation)
+            try await requireHostedSigner(state)
             let existing = try await hostedClient.authority()
             let authority: HostedJournalAuthority
             if existing.state == .cancelled { authority = existing }
@@ -1611,7 +1679,9 @@ final class AppModel {
                 authority = try CalorieHostedWire.decode(HostedJournalAuthority.self, from: response)
             }
             guard authority.isValid, authority.epoch == epoch, authority.state == .cancelled else { throw HostedJournalError.invalidResponse }
+            try await checkHostedOwner(state, generation: generation)
             try await hostedFence.removeAfterCancellation(expected: state.ownerFingerprint)
+            try await checkHostedOwner(state, generation: generation)
             var next = document
             next.syncState = .pending
             try await saveHosted(nil, document: next)
@@ -1626,13 +1696,17 @@ final class AppModel {
               state.phase == .active || state.phase == .retired else { return }
         hostedBusy = true
         defer { hostedBusy = false }
+        let generation = storeGeneration
         do {
+            try await checkHostedOwner(state, generation: generation)
+            try await requireHostedSigner(state)
             // Lock this native copy before sending revocation; stale iCloud is never resumed.
             state.phase = .retired
             try await saveHosted(state, document: document)
             let response = try await hostedClient.request(.revoke, payload: CalorieHostedWire.encode(CalorieHostedWire.Epoch(epoch: epoch)), confirmed: true)
             let authority = try CalorieHostedWire.decode(HostedJournalAuthority.self, from: response)
             guard authority.isValid, authority.epoch == epoch, !authority.nativeAllowed else { throw HostedJournalError.invalidResponse }
+            try await checkHostedOwner(state, generation: generation)
             try await hostedClient.forgetRetiredEnrollment(confirmed: true)
             hostedNotice = "This device is disconnected. Your hosted journal remains available for authorized ChatGPT access."
         } catch { hostedNotice = error.localizedDescription }
@@ -1648,6 +1722,7 @@ final class AppModel {
         do {
             let generation = storeGeneration
             try await checkHostedOwner(state, generation: generation)
+            try await requireHostedSigner(state)
             let authority = try await hostedClient.authority()
             try await checkHostedOwner(state, generation: generation)
             guard authority.isValid, authority.state == .active, authority.nativeAllowed, authority.epoch == state.epoch,
@@ -1676,6 +1751,7 @@ final class AppModel {
         let generation = storeGeneration
         do {
             try await checkHostedOwner(state, generation: generation)
+            try await requireHostedSigner(state)
             if state.phase == .active {
                 guard let proof, proof == (try HostedJournalExportProof(state: state)) else {
                     throw HostedJournalError.server(code: "conflict", status: 409)
@@ -1740,13 +1816,14 @@ final class AppModel {
         }
         do {
             try await checkHostedOwner(initial, generation: generation)
+            let signer = try await requireHostedSigner(initial)
             let authority = try await hostedClient.authority()
             guard authority.isValid, authority.epoch == initial.epoch, authority.state == .active else { throw HostedJournalError.invalidResponse }
             if !authority.nativeAllowed {
                 try await retireHostedCopy(epoch: authority.epoch, generation: generation)
                 throw HostedJournalError.nativeAccessDisabled
             }
-            try await updateHostedConsent(authority, generation: generation)
+            try await updateHostedConsent(authority, generation: generation, signer: signer)
             try await pullHostedChanges(generation: generation)
             for _ in 0..<20 {
                 guard try await flushHostedBatch(generation: generation) else { break }
@@ -1763,11 +1840,14 @@ final class AppModel {
         }
     }
 
-    private func updateHostedConsent(_ authority: HostedJournalAuthority, generation: UUID) async throws {
+    private func updateHostedConsent(_ authority: HostedJournalAuthority, generation: UUID, signer: String? = nil) async throws {
         await acquireLocalWrite()
         defer { releaseLocalWrite() }
         guard generation == storeGeneration, var state = hostedState, state.epoch == authority.epoch else { return }
-        if state.mcpAllowed == authority.mcpAllowed && state.consentRevision == authority.consentRevision { return }
+        guard signer == nil || state.deviceID == nil || state.deviceID == signer else { throw HostedJournalError.accountMismatch }
+        let deviceID = signer ?? state.deviceID
+        if state.mcpAllowed == authority.mcpAllowed && state.consentRevision == authority.consentRevision && state.deviceID == deviceID { return }
+        state.deviceID = deviceID
         state.mcpAllowed = authority.mcpAllowed
         state.consentRevision = authority.consentRevision
         try await saveHosted(state, document: document)
@@ -1780,6 +1860,7 @@ final class AppModel {
         let generation = storeGeneration
         do {
             try await checkHostedOwner(state, generation: generation)
+            try await requireHostedSigner(state)
             let current = try await hostedClient.authority()
             try await checkHostedOwner(state, generation: generation)
             guard current.isValid, current.epoch == state.epoch, current.state == .active, current.nativeAllowed else { throw HostedJournalError.nativeAccessDisabled }

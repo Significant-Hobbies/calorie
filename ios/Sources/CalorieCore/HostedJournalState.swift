@@ -140,6 +140,8 @@ public struct HostedJournalState: Codable, Equatable, Sendable {
     public enum Phase: String, Codable, Sendable { case preparing, staging, active, recovering, retired, erasing, localAfterErasure }
     public var phase: Phase
     public var ownerFingerprint: String
+    /// Exact local signing identity which owns this replica. Older envelopes may omit it.
+    public var deviceID: String?
     public var epoch: String?
     public var mcpAllowed: Bool?
     public var consentRevision: Int64?
@@ -163,6 +165,9 @@ public struct HostedJournalState: Codable, Equatable, Sendable {
               (0...9_007_199_254_740_991).contains(cursor), records.count <= 20_000,
               records.allSatisfy({ $0.key == $0.value.record.key && $0.value.record.validVersion && $0.value.sequence > 0 }),
               Set(outbox.map(\.requestId)).count == outbox.count else { return false }
+        if let deviceID {
+            guard deviceID.count == 64, deviceID.allSatisfy({ "0123456789abcdef".contains($0) }) else { return false }
+        }
         if let epoch {
             guard UUID(uuidString: epoch)?.uuidString.lowercased() == epoch else { return false }
         } else if [.active, .staging, .retired, .erasing, .localAfterErasure].contains(phase) { return false }
