@@ -49,6 +49,7 @@ private actor HostedTransportFixture: CalorieHostedTransport {
     private(set) var finishCalls = 0
     private var active = false
     private var frozen = false
+    private var cancelled = false
     private var mcpAllowed = false
     private var consentRevision: Int64 = 1
     private(set) var authorizeCalls = 0
@@ -93,8 +94,8 @@ private actor HostedTransportFixture: CalorieHostedTransport {
         guard identity != .notEnrolled else { throw HostedJournalError.enrollmentRequired }
         guard remoteEnrolled else { throw HostedJournalError.server(code: "busy", status: 409) }
         identity = .enrolled
-        let data = try JSONSerialization.data(withJSONObject: ["epoch": epoch, "state": frozen ? "frozen" : active ? "active" : "staging", "sequence": frozen ? frozenSequence : changes.count,
-                                                               "consentRevision": consentRevision, "mcpAllowed": mcpAllowed, "nativeAllowed": !frozen, "nativeRevision": frozen ? 2 : 1])
+        let data = try JSONSerialization.data(withJSONObject: ["epoch": epoch, "state": cancelled ? "cancelled" : frozen ? "frozen" : active ? "active" : "staging", "sequence": frozen ? frozenSequence : changes.count,
+                                                               "consentRevision": consentRevision, "mcpAllowed": mcpAllowed, "nativeAllowed": !frozen && !cancelled, "nativeRevision": frozen || cancelled ? 2 : 1])
         return try CalorieHostedWire.decode(HostedJournalAuthority.self, from: data)
     }
 
@@ -120,6 +121,13 @@ private actor HostedTransportFixture: CalorieHostedTransport {
             guard confirmed, await source.verifiedUnchanged, request.count == changes.count, request.epoch == epoch else { throw HostedJournalError.invalidPayload }
             active = true
             mcpAllowed = true
+            consentRevision += 1
+            return try CalorieHostedWire.encode(await authority())
+        case .abort:
+            let request = try CalorieHostedWire.decode(CalorieHostedWire.Epoch.self, from: payload)
+            guard confirmed, !active, !frozen, request.epoch == epoch else { throw HostedJournalError.invalidPayload }
+            cancelled = true
+            mcpAllowed = false
             consentRevision += 1
             return try CalorieHostedWire.encode(await authority())
         case .commit:
@@ -267,6 +275,9 @@ final class CalorieHostedJournalTests: XCTestCase {
         let finishBeforeRetry = await client.finishCalls
         XCTAssertFalse(markerBeforeRetry)
         XCTAssertEqual(finishBeforeRetry, 0)
+        await first.cancelHostedSetup(confirmed: true)
+        let afterUnverifiedCancel = try await store.loadEnvelope()
+        XCTAssertEqual(afterUnverifiedCancel, pending)
         let blocked = await first.saveFood(Food(name: "Blocked while pending", servingName: "portion", nutrients: .zero))
         XCTAssertFalse(blocked)
         await client.loseNextFinishAcknowledgement()
@@ -289,6 +300,35 @@ final class CalorieHostedJournalTests: XCTestCase {
         let pushes = await mirror.pushes
         XCTAssertEqual(finalFinishes, 1)
         XCTAssertEqual(pushes, 0)
+    }
+
+    func testCancellationRecoversVerifiedStagingEpochAfterLostFinish() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
+        var initial = CalorieDocument.sample
+        initial.syncState = .synced
+        try await store.save(initial)
+        let source = HostedSourceFixture()
+        let client = HostedTransportFixture(store: store, source: source)
+        await client.loseNextFinishAcknowledgement()
+        let native = model(store: store, source: source, client: client, mirror: HostedMirrorFixture())
+        await native.load()
+        await native.connectHosted(ticket: String(repeating: "c", count: 64), confirmed: true)
+        XCTAssertEqual(native.hostedState?.phase, .preparing)
+        XCTAssertNil(native.hostedState?.epoch)
+        let markerBefore = await source.marker
+        XCTAssertTrue(markerBefore)
+        await native.cancelHostedSetup(confirmed: true)
+        XCTAssertNil(native.hostedState)
+        let markerAfter = await source.marker
+        XCTAssertFalse(markerAfter)
+        let stages = await client.stageCalls
+        XCTAssertTrue(stages.isEmpty)
+        XCTAssertEqual(native.document.foods, initial.foods)
+        XCTAssertEqual(native.document.foodEntries, initial.foodEntries)
+        let saved = await native.saveFood(Food(name: "After verified cancellation", servingName: "portion", nutrients: .zero))
+        XCTAssertTrue(saved)
     }
 
     func testExplicitDeviceKeyRecoveryKeepsStagedSnapshotAndMarker() async throws {

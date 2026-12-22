@@ -79,7 +79,7 @@ struct CalorieHostedJournalControls: View {
                     Button(model.hostedState == nil ? "Connect hosted journal" : "Resume hosted connection") { showConnect = true }
                         .frame(minHeight: 44)
                         .disabled(model.hostedBusy || model.isSyncing || model.isSaving || (model.hostedState == nil && ticket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
-                    if let state = model.hostedState, state.epoch != nil, state.phase == .staging || state.phase == .preparing {
+                    if let state = model.hostedState, state.phase == .staging || state.phase == .preparing {
                         Button("Cancel hosted setup", role: .destructive) { showCancel = true }
                             .frame(minHeight: 44).disabled(model.hostedBusy)
                     }

@@ -1663,7 +1663,7 @@ final class AppModel {
     }
 
     func cancelHostedSetup(confirmed: Bool) async {
-        guard confirmed, !hostedBusy, !isSyncing, !isSaving, let state = hostedState, let epoch = state.epoch,
+        guard confirmed, !hostedBusy, !isSyncing, !isSaving, let state = hostedState,
               state.phase == .staging || state.phase == .preparing, let hostedFence else { return }
         hostedBusy = true
         defer { hostedBusy = false }
@@ -1672,6 +1672,11 @@ final class AppModel {
             try await checkHostedOwner(state, generation: generation)
             try await requireHostedSigner(state)
             let existing = try await hostedClient.authority()
+            guard existing.isValid, existing.state == .staging || existing.state == .cancelled,
+                  state.epoch == nil || state.epoch == existing.epoch else { throw HostedJournalError.invalidResponse }
+            // A lost finish acknowledgement can leave preparing without a
+            // local epoch. The signed status is the authoritative epoch.
+            let epoch = existing.epoch
             let authority: HostedJournalAuthority
             if existing.state == .cancelled { authority = existing }
             else {
