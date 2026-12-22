@@ -128,6 +128,8 @@ HTTP transport unwraps `data` after validating this envelope.
 | `nativeCommit` | `{epoch,nativeRevision,requestId,mutations}` | `{records,sequence}` |
 | `changes` | `{epoch,nativeRevision,cursor,limit}` | `{changes,nextCursor,hasMore}` |
 | `abort` | `{epoch,nativeRevision}` | Authority |
+| `erase` | `{epoch,nativeRevision,sequence,count,digest,confirm:true}` | Frozen authority |
+| `authorizeMcp` | `{epoch,nativeRevision,consentRevision,confirm:true}` | Authority with new revision |
 | `revokeNative` | `{epoch,nativeRevision}` | Authority |
 | `reauthorizeNative` | `{epoch,expectedNativeRevision,recoveryId}` | Authority |
 | `tool` | `{authorization,epoch,consentRevision,tool,args}` | `{ok:true,state,data}` |
@@ -202,13 +204,38 @@ request digest produces a conflict, and an uncertain provider response exposes a
 indeterminate state that can be resolved by retrying the exact request. Neither an
 accepted native job nor an uncertain write is reported as committed.
 
-Before rollout, define owner-only export, explicit hosted MCP reauthorization after
-revocation, complete withdrawal and account deletion, key rotation, backup retention,
-and purge including immutable history and receipts. A normal record deletion is a
-sync tombstone and does not purge historical versions. No production retention promise
-is made until the product's deletion and backup expiration paths are tested. The
-owner must be able to export an exact current document and verify any change back to
-local/private iCloud authority before the old hosted source is frozen or purged.
+An explicit native export and terminal erasure are separate from record tombstones.
+The owner first synchronizes and exports the complete local hosted projection,
+including tombstones and acknowledged versions. The native signer submits the exact
+current sequence, count and digest with explicit confirmation. The digest uses the
+same manifest format as migration, with the hosted record's modifiedAt stamp. The
+product verifies all three values, then atomically purges current records, changes and
+content-bearing receipts, advances both grant revisions, and retains a frozen owner
+fence and minimal deletion receipt. An exact lost-acknowledgement replay confirms
+the same terminal state. The native app can retain an exported local-only document.
+The prior private iCloud zone remains separately controlled for recovery.
+
+An owner can revoke MCP access while retaining native synchronization. Explicit
+native reauthorization requires the current native grant and exact revoked consent
+revision; a successful grant advances the revision. Subsequent ChatGPT calls also
+require live delegated OAuth scopes. A normal record deletion remains a versioned
+sync tombstone. Cloudflare D1's point-in-time recovery retains encrypted prior data for
+up to 7 days on Workers Free or 30 days on Workers Paid. Do not restore a backup
+over a live authority or resurrect data previously erased by the owner.
+
+The hosted service is a separate private Worker, `calorie-hosted-journal`, exposing
+only named `CalorieHostedJournalEntrypoint` service binding RPC. Its public fetch returns
+404 and Workers.dev and preview URLs are disabled. It uses the isolated
+`HOSTED_JOURNAL_DB` schema. The historical account-scoped product D1 is bound only
+to atomically retire the obsolete product iCloud MCP sessions and pairings for
+the qualifying subject before prepare. A durable D1 trigger fence prevents older
+product code from recreating those sessions. Apply the additive legacy fence
+migration before enabling the hosted service. Configure `HOSTED_JOURNAL_KEYS` as an
+encrypted Worker secret containing the current key ID and a map of base64url 256-bit
+keys, and `HOSTED_JOURNAL_QUALIFICATION_SUBJECT` as the verified owner subject.
+Keep mode paused through deployment and qualification until the new native app
+and companion are ready. No journal records should be copied merely by deploying
+either service.
 
 ## Release gates
 
@@ -220,8 +247,8 @@ local/private iCloud authority before the old hosted source is frozen or purged.
 3. PR3 integrates the companion and gateway private binding, explicit hosted consent,
    native proof and old authority fence. Before the first cutover, the historical
    Calorie product `/api/icloud/mcp` and pairing routes and legacy personal/legacy D1
-   journal paths must also fail closed for a hosted owner. No route can bypass the
-   companion fence or expose stale journal data.
+   journal paths must avoid stale authority access. The retired iCloud endpoint has
+   its own durable legacy fence and the historical D1 journal is preserved separately.
 4. PR4 performs staged owner-only privacy and physical tests, with disposable saved
    food and meal records, verified phone-off hosted commits, native import, reverse
    edit, CAS and cleanup, exact owner isolation, hosted revocation and recovery,

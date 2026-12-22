@@ -61,6 +61,8 @@ function database(options: DatabaseOptions) {
       image TEXT,
       personal_user_id TEXT
     );
+    CREATE TABLE account (accountId TEXT, providerId TEXT, userId TEXT);
+    CREATE TABLE mcp_icloud_hosted_fences (subject TEXT, hosted_retired_at INTEGER);
     CREATE TABLE session (
       id TEXT PRIMARY KEY NOT NULL,
       expiresAt INTEGER NOT NULL,

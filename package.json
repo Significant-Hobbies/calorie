@@ -42,6 +42,7 @@
     "better-auth": "1.7.16",
     "drizzle-orm": "0.45.2",
     "hono": "4.13.3",
+    "significant-hobbies-hub": "github:Significant-Hobbies/significanthobbies#818f8d3631f09804d4f121e835a492ef31502568",
     "zod": "4.6.6"
   },
   "devDependencies": {

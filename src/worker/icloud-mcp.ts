@@ -43,6 +43,7 @@ import {
   searchSavedFoods,
 } from './icloud-nutrition';
 import type { App, AppContext } from './types';
+import { requireUnfencedICloudSubject } from './hosted-journal/legacy-access';
 
 const empty = z.strictObject({});
 const confirmed = z.strictObject({ confirm: z.literal(true) });
@@ -274,6 +275,7 @@ async function callJournalTool(
       )
     );
   try {
+    await requireUnfencedICloudSubject(c.env.DB, grant.googleId);
     return rpc(id, toolResult(name, await tool.run(c, grant.googleId, params?.arguments ?? {})));
   } catch (error) {
     return rpc(id, toolResult(name, safeError(error), true));

@@ -1,18 +1,20 @@
 import { z } from 'zod';
 import { journalName, recordKind, type RecordKind } from '../icloud-records';
 
-export class HostedJournalError extends Error {
-  constructor(
-    readonly code: string,
-    message: string
-  ) {
-    super(message);
-  }
-}
+import {
+  type HostedPrincipal,
+  type HostedRecord as SharedHostedRecord,
+  type NativeRecord as SharedNativeRecord,
+  HostedJournalError,
+  MAX_PAYLOAD_BYTES,
+  MAX_RECORDS,
+  byteLength,
+  type JournalRecordPolicy,
+} from 'significant-hobbies-hub/hosted-journal';
+import { describeJournalSchema } from '../icloud-records';
 
-export const MAX_RECORDS = 20_000;
-const MAX_PAYLOAD_BYTES = 100_000;
-export const MAX_BATCH_BYTES = 500_000;
+export { HostedJournalError, byteLength };
+export type { HostedPrincipal };
 const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu);
 const integer = z.number().int().safe();
 const timestamp = z.iso.datetime({ offset: true });
@@ -165,21 +167,9 @@ export type StageInput = z.infer<typeof stageInput>;
 export type NativeCommitInput = z.infer<typeof nativeCommitInput>;
 export type ManifestInput = z.infer<typeof manifestInput>;
 export type ChangesInput = z.infer<typeof changesInput>;
-export type NativeRecord = z.infer<typeof nativeRecord>;
-export type HostedRecord = NativeRecord & { version: string; modifiedAt: number };
+type NativeRecord = SharedNativeRecord<RecordKind>;
+export type HostedRecord = SharedHostedRecord<RecordKind>;
 
-// This value is constructed at the verified native or private RPC boundary.
-// There is no public HTTP endpoint in this synthetic service.
-export type HostedPrincipal = { issuer: string; subject: string; appleOwnerFingerprint: string };
-export type Authority = {
-  epoch: string;
-  consentRevision: number;
-  state: 'staging' | 'active' | 'frozen' | 'cancelled';
-  sequence: number;
-  mcpAllowed: boolean;
-  nativeAllowed: boolean;
-  nativeRevision: number;
-};
 export type HostedToolRequest = {
   epoch: string;
   consentRevision: number;
@@ -187,10 +177,6 @@ export type HostedToolRequest = {
   tool: string;
   args: unknown;
 };
-
-export function byteLength(value: string) {
-  return new TextEncoder().encode(value).length;
-}
 
 function validateNativeRecord(record: NativeRecord) {
   const id = journalName(record.kind, record.id).id;
@@ -210,20 +196,11 @@ function validateNativeRecord(record: NativeRecord) {
   }
 }
 
-export function validateBatch(records: NativeRecord[]) {
-  const keys = new Set<string>();
-  let bytes = 0;
-  for (const record of records) {
-    validateNativeRecord(record);
-    const key = `${record.kind}:${record.id}`;
-    if (keys.has(key))
-      throw new HostedJournalError(
-        'invalid_record',
-        'A native batch contains a duplicate record ID.'
-      );
-    keys.add(key);
-    bytes += byteLength(record.payload ?? '');
-  }
-  if (bytes > MAX_BATCH_BYTES)
-    throw new HostedJournalError('invalid_input', 'The native batch exceeds the supported size.');
-}
+export const calorieRecordPolicy: JournalRecordPolicy<RecordKind> = {
+  validate: validateNativeRecord,
+  requiredRecords: (['profile', 'cycleContext', 'theme'] as const).map((kind) => ({
+    kind,
+    id: journalName(kind).id,
+  })),
+  canDelete: (kind) => describeJournalSchema(kind).deletable,
+};

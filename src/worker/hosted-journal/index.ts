@@ -11,7 +11,7 @@ import {
   type StageInput,
 } from './contract';
 import type { JournalCipher } from './crypto';
-import { NativeHostedJournal } from './native';
+import { type AuthorizeMcpInput, type EraseInput, NativeHostedJournal } from './native';
 import { HostedStore } from './store';
 import { HostedJournalTools } from './tools';
 
@@ -130,6 +130,12 @@ export class HostedJournalRpc {
   }
   abort(principal: HostedPrincipal, input: NativeGrant) {
     return result(() => this.native.abort(this.verifiedNative(principal), input), true);
+  }
+  authorizeMcp(principal: HostedPrincipal, input: AuthorizeMcpInput) {
+    return result(() => this.native.authorizeMcp(this.verifiedNative(principal), input), true);
+  }
+  erase(principal: HostedPrincipal, input: EraseInput) {
+    return result(() => this.native.erase(this.verifiedNative(principal), input), true);
   }
   revokeNative(principal: HostedPrincipal, input: NativeGrant) {
     return result(() => this.native.revokeNative(this.verifiedNative(principal), input), true);

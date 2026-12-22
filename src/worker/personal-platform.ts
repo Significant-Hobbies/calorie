@@ -8,6 +8,7 @@ import {
   findCalorieUserByPersonalId,
 } from './shared-identity';
 import type { App, AppContext } from './types';
+import { historicalJournalResponse } from './hosted-journal/legacy-access';
 
 async function authenticatePersonalRequest(c: AppContext): Promise<Response | null> {
   const forwardedUserId = c.req.header('X-Personal-User-Id')?.trim();
@@ -88,6 +89,8 @@ export function registerPersonalPlatformRoutes(app: App) {
   app.use('/v1/personal/*', async (c, next) => {
     const failure = await authenticatePersonalRequest(c);
     if (failure) return failure;
+    const response = await historicalJournalResponse(c, c.get('userId'));
+    if (response) return response;
     await next();
   });
   app.get('/v1/personal/summary', summary);

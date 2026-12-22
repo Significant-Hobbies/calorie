@@ -31,6 +31,9 @@ importers:
       hono:
         specifier: 4.13.3
         version: 4.13.3
+      significant-hobbies-hub:
+        specifier: github:Significant-Hobbies/significanthobbies#818f8d3631f09804d4f121e835a492ef31502568
+        version: https://codeload.github.com/Significant-Hobbies/significanthobbies/tar.gz/818f8d3631f09804d4f121e835a492ef31502568
       zod:
         specifier: 4.6.6
         version: 4.6.6
@@ -1632,6 +1635,11 @@ packages:
   siginfo@2.0.0:
     resolution: {integrity: sha512-ybx0WO1/8bSBLEWXZvEd7gMW3Sn3JFlW3TvX1nREbDLRNQNaeNN8WK0meBwPdAaOI7TtRRRJn/Es1zhrrCHu7g==}
 
+  significant-hobbies-hub@https://codeload.github.com/Significant-Hobbies/significanthobbies/tar.gz/818f8d3631f09804d4f121e835a492ef31502568:
+    resolution: {tarball: https://codeload.github.com/Significant-Hobbies/significanthobbies/tar.gz/818f8d3631f09804d4f121e835a492ef31502568}
+    version: 0.1.0
+    engines: {node: '>=22'}
+
   sisteransi@1.0.5:
     resolution: {integrity: sha512-bLGGlR1QxBcynn2d5YmDX4MGjlZvy2MRBDRNHLJ8VI6l6+9FUiyTFNJ0IveOSP0bcXgVDPRcfGqA0pjaqUpfVg==}
 
@@ -2994,6 +3002,8 @@ snapshots:
   shebang-regex@3.0.0: {}
 
   siginfo@2.0.0: {}
+
+  significant-hobbies-hub@https://codeload.github.com/Significant-Hobbies/significanthobbies/tar.gz/818f8d3631f09804d4f121e835a492ef31502568: {}
 
   sisteransi@1.0.5: {}
 

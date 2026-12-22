@@ -1,4 +1,4 @@
--- Dedicated hosted journal D1 only. Never apply to the existing product database.
+-- Dedicated hosted journal D1 only. Never apply to the existing product database or another product’s ledger.
 CREATE TABLE hosted_authorities (
   owner_id TEXT PRIMARY KEY NOT NULL,
   google_pin TEXT NOT NULL UNIQUE,

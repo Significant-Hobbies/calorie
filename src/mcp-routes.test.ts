@@ -8,6 +8,7 @@ function fakeDatabase(options?: {
   tokenUser?: string | null;
   foods?: Record<string, unknown>[];
   totalFoods?: number;
+  hostedFence?: boolean;
 }) {
   const calls: QueryCall[] = [];
   const tokenUser = options?.tokenUser === undefined ? 'owner-a' : options.tokenUser;
@@ -27,6 +28,8 @@ function fakeDatabase(options?: {
               return null;
             },
             all: async () => {
+              if (sql.includes('FROM mcp_icloud_hosted_fences'))
+                return { results: options?.hostedFence ? [{ hosted_retired_at: null }] : [] };
               if (sql.includes('FROM foods')) return { results: foods };
               return { results: [] };
             },
@@ -45,6 +48,14 @@ function readRequest(path: string, token = createReadToken()) {
 }
 
 describe('Calorie MCP routes', () => {
+  it('rejects historical read tokens after the linked owner selects hosted authority', async () => {
+    const { db, calls } = fakeDatabase({ hostedFence: true });
+    const response = await app.fetch(readRequest('/api/mcp/foods'), { DB: db } as never);
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toMatchObject({ code: 'HOSTED_JOURNAL_AUTHORITY' });
+    expect(calls.some((call) => call.sql.includes('FROM foods'))).toBe(false);
+  });
+
   it('binds saved-food reads to the token owner and clamps pagination', async () => {
     const food = {
       id: 'food-a',

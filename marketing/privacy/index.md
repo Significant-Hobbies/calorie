@@ -4,7 +4,7 @@ description: "How Calorie handles local journal data, optional private cloud syn
 canonical: https://calorie.significanthobbies.com/privacy/
 product: "Calorie"
 status: "Internal TestFlight only. No public invite or App Store listing."
-last_updated: 2026-12-19
+last_updated: 2026-12-23
 ---
 
 # Your journal stays yours.
@@ -21,11 +21,15 @@ Foods, entries, calories, carbs, protein, fibre, water, routine check-offs, weig
 
 ## Optional private sync
 
-Recent versions sync your journal through your private iCloud database when you enable sync. The previous version used a private, account-scoped journal in Cloudflare D1.
+Calorie can sync through your private iCloud database. For eligible internal testers, a separately consented hosted journal can instead keep an authoritative, account-scoped journal in Calorie’s Cloudflare D1 service. The native app retains an offline copy. Moving to this mode requires your explicit approval, account verification and a complete source migration.
 
 ## Optional MCP connection
 
 When private iCloud MCP access is enabled, you can authorize your connected Google identity and the Apple Account used for your Calorie journal. Calorie stores the associated account identifiers and an encrypted, rotating Apple web session credential in Cloudflare D1. Requested journal records and changes pass through the MCP service to or from your private iCloud database. The MCP service does not keep a second copy of the journal. Journal content may be shared with your chosen MCP client when you request it. Writes require a separate OAuth permission and confirmation. Disconnecting the iCloud connection removes the stored pairing and credential, and your Apple sign-in may need periodic renewal. You can disconnect through the Calorie account verification page even if you granted only read access.
+
+## Optional hosted journal and MCP access
+
+If you choose hosted journal mode, the migrated record contents can include saved foods and nutrition entries, water, weight, user-named routines and check-ins, goals, profile, cycle context, appearance settings and daily notes. Calorie encrypts stored record contents, change history and mutation receipts. The service can process the records to complete your authorized requests even when your device is offline. Your selected MCP client receives the journal information needed for the requests you authorize. Separate delegated permission and confirmation are required for writes. You can revoke MCP permission while retaining native synchronization and authorize it again from the app.
 
 ## Account and service data
 
@@ -37,7 +41,7 @@ The same optional key enables endpoint health measurements for API performance: 
 
 ## Your controls
 
-The native app includes local data export and deletion controls. Signing out does not silently delete a local journal. If you use sync, account and cloud-data deletion are handled through the app’s account controls or the support route. Exported files are your responsibility once they leave the app.
+The native app includes local data export and deletion controls. Signing out does not erase a local journal. For a hosted journal, export and verify the current projection before explicitly erasing the hosted copy. Erasure removes live records, stored changes and content-bearing receipts and disables hosted grants. Minimal identity and revocation metadata remains to prevent an old connection from reopening a deleted journal. Cloudflare D1 point-in-time backups may retain encrypted data for up to 30 days depending on the service plan. The original private iCloud source is preserved during migration and has separate deletion controls. Account deletion and other data requests can be made through the app or support. Exported files are your responsibility once they leave the app.
 
 ## Sensitive information and estimates
 
@@ -45,7 +49,7 @@ Calorie is a personal tracking tool, not medical care. Do not use it for diagnos
 
 ## Effective date
 
-Last updated 19 December 2026. Material privacy changes will be reflected on this page before a public App Store release.
+Last updated 23 December 2026. Material privacy changes will be reflected on this page before a public App Store release.
 
 ## Product boundaries
 
