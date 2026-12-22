@@ -10,7 +10,7 @@
   "vars": {
     "AUTH0_ISSUER": "https://dev-0suel086hm1blvg7.us.auth0.com/",
     "AUTH0_MCP_AUDIENCE": "https://mcp.significanthobbies.com/calorie/mcp",
-    "HOSTED_JOURNAL_MODE": "paused"
+    "HOSTED_JOURNAL_MODE": "qualification"
   },
   "d1_databases": [
     {
