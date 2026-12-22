@@ -49,6 +49,8 @@ import {
 
 const MAX_SCAN_RECORDS = 6_000;
 const MAX_SCAN_BYTES = 8_000_000;
+const MAX_TOOL_RESPONSE_BYTES = 300_000;
+const MAX_PAGE_ITEM_BYTES = 250_000;
 
 function asJournal(record: HostedRecord): JournalRecord {
   return {
@@ -189,12 +191,43 @@ async function listRecords(context: Context, input: z.infer<typeof recordList>) 
     [input.kind],
     limit
   );
-  const last = records.at(-1);
+  let consumed = 0;
+  let bytes = 0;
+  const items: JournalRecord[] = [];
+  for (const record of records) {
+    if (record.payload !== null) {
+      const item = publicRecord(asJournal(record));
+      const size = byteLength(JSON.stringify(item));
+      if (bytes + size > MAX_PAGE_ITEM_BYTES) break;
+      bytes += size;
+      items.push(item);
+    }
+    consumed += 1;
+  }
+  const last = records[consumed - 1];
   return {
-    items: records
-      .filter((record) => record.payload !== null)
-      .map((record) => publicRecord(asJournal(record))),
-    nextCursor: records.length === limit && last ? `${cursorPrefix}${last.id}` : null,
+    items,
+    nextCursor:
+      last && (consumed < records.length || records.length === limit)
+        ? `${cursorPrefix}${last.id}`
+        : null,
+  };
+}
+
+function boundOffsetPage<
+  T extends { items: JournalRecord[]; total: number; nextOffset: number | null },
+>(page: T, offset: number) {
+  let bytes = 0;
+  const items = [];
+  for (const item of page.items) {
+    bytes += byteLength(JSON.stringify(item));
+    if (bytes > MAX_PAGE_ITEM_BYTES) break;
+    items.push(item);
+  }
+  return {
+    ...page,
+    items,
+    nextOffset: offset + items.length < page.total ? offset + items.length : null,
   };
 }
 
@@ -277,7 +310,10 @@ const tools = {
   ),
   log_saved_food: writeTool(savedFoodLog, (input) => input.id.toLowerCase(), logFood),
   search_saved_foods: readTool(foodsInput, async (context, input) =>
-    searchSavedFoodsFromRecords(await scan(context, ['food']), input, 'hosted-journal')
+    boundOffsetPage(
+      searchSavedFoodsFromRecords(await scan(context, ['food']), input, 'hosted-journal'),
+      input.offset
+    )
   ),
   get_daily_nutrition: readTool(dailyInput, async (context, input) =>
     dailyNutritionForRecords(
@@ -294,7 +330,10 @@ const tools = {
     )
   ),
   list_goal_cycles: readTool(cycleInput, async (context, input) =>
-    listGoalCyclesFromRecords(await scan(context, ['goalCycle']), input, 'hosted-journal')
+    boundOffsetPage(
+      listGoalCyclesFromRecords(await scan(context, ['goalCycle']), input, 'hosted-journal'),
+      input.offset
+    )
   ),
 };
 
@@ -311,7 +350,7 @@ export class HostedJournalTools {
     const owner = await this.store.authority(principal);
     requireMcp(owner, request, false);
     const data = await tool.run({ store: this.store, owner }, request.args);
-    if (byteLength(JSON.stringify(data)) > 2_500_000)
+    if (byteLength(JSON.stringify(data)) > MAX_TOOL_RESPONSE_BYTES)
       throw new HostedJournalError(
         'too_many_records',
         'The journal response exceeds the supported limit.'

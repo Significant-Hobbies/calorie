@@ -162,7 +162,9 @@ per stage/commit, 100,000 UTF-8 payload bytes per record, and 500,000 per batch.
 valid journals fail explicitly and retain their source until scalable transfer has
 been qualified. A change page returns at most 20 records and 500,000 payload bytes.
 Search and summary scans have separate 6,000-row and 8,000,000-byte limits. An exceeded
-scan returns a bounded error instead of a partial total.
+scan returns a bounded error instead of a partial total. MCP pages also respect the
+shared gateway response maximum (300,000 serialized data bytes, with an earlier
+250,000-byte pagination cutoff); large non-paginated summaries fail safely.
 
 MCP tool results are `{ok:true,state:'read'|'applied',data}` or
 `{ok:false,state:'rejected'|'indeterminate',error:{code,message}}`. Tool inputs and
