@@ -1513,9 +1513,8 @@ final class AppModel {
 
     @discardableResult
     private func requireHostedSigner(_ state: HostedJournalState) async throws -> String {
-        guard let signer = try await hostedClient.localDeviceID(), state.deviceID == nil || state.deviceID == signer else {
-            throw HostedJournalError.accountMismatch
-        }
+        guard let signer = try await hostedClient.localDeviceID() else { throw HostedJournalError.enrollmentRequired }
+        guard state.deviceID == nil || state.deviceID == signer else { throw CalorieHostedReplicaError.signerChanged }
         return signer
     }
 
@@ -1837,8 +1836,8 @@ final class AppModel {
             hostedNotice = hostedHasConflict ? "A hosted record changed elsewhere. Review the pending edits before retrying." : nil
         } catch {
             guard generation == storeGeneration else { return }
-            if let epoch = initial.epoch, let identity = try? await hostedClient.localIdentityStatus(),
-               identity == .disabled || identity == .notEnrolled {
+            let identity = try? await hostedClient.localIdentityStatus()
+            if let epoch = initial.epoch, error is CalorieHostedReplicaError || identity == .disabled || identity == .notEnrolled {
                 try? await retireHostedCopy(epoch: epoch, generation: generation)
             }
             hostedNotice = error.localizedDescription

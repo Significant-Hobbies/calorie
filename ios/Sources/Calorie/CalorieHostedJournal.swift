@@ -14,6 +14,12 @@ protocol CalorieHostedTransport: Sendable {
 
 extension HostedJournalClient: CalorieHostedTransport {}
 
+enum CalorieHostedReplicaError: LocalizedError {
+    case signerChanged
+
+    var errorDescription: String? { "This device’s signing key changed. Recover your hosted journal to continue syncing." }
+}
+
 enum CalorieHostedWire {
     struct Stage: Codable {
         let epoch: String

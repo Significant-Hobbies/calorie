@@ -76,6 +76,7 @@ private actor HostedTransportFixture: CalorieHostedTransport {
     func localDeviceID() async throws -> String? { identity == .notEnrolled ? nil : deviceID }
     func failNextPreflight(_ error: HostedJournalError) { preflightError = error }
     func loseNextFinishAcknowledgement() { loseFinishAck = true }
+    func replaceSignerForTest() { deviceID = String(repeating: "e", count: 64) }
     func enroll(ticket: String, confirmed: Bool, beforeFinish: (@Sendable (String) async throws -> Void)?) async throws -> HostedJournalAuthority {
         guard confirmed, ticket.count == 64 else { throw HostedJournalError.invalidTicket }
         if let error = preflightError { preflightError = nil; throw error }
@@ -329,6 +330,43 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertEqual(native.document.foodEntries, initial.foodEntries)
         let saved = await native.saveFood(Food(name: "After verified cancellation", servingName: "portion", nutrients: .zero))
         XCTAssertTrue(saved)
+    }
+
+    func testVerifiedLocalSignerChangeRetiresReplicaWithoutLosingPendingEdit() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
+        var initial = CalorieDocument.sample
+        initial.syncState = .synced
+        try await store.save(initial)
+        let source = HostedSourceFixture()
+        let client = HostedTransportFixture(store: store, source: source)
+        let mirror = HostedMirrorFixture()
+        let native = model(store: store, source: source, client: client, mirror: mirror)
+        await native.load()
+        await native.connectHosted(ticket: String(repeating: "c", count: 64), confirmed: true)
+        await native.connectHosted(ticket: "", confirmed: true)
+        XCTAssertEqual(native.hostedState?.phase, .active)
+        native.setMCPRenewalForegroundActive(false)
+        while native.isSyncing { await Task.yield() }
+        let food = Food(name: "Local pending edit", servingName: "portion", nutrients: .zero)
+        let saved = await native.saveFood(food)
+        XCTAssertTrue(saved)
+        let pending = try await store.loadEnvelope()
+        XCTAssertEqual(pending.hosted?.outbox.count, 1)
+        await client.replaceSignerForTest()
+        native.setMCPRenewalForegroundActive(true)
+        await native.syncNow()
+        let retired = try await store.loadEnvelope()
+        XCTAssertEqual(retired.hosted?.phase, .retired)
+        XCTAssertEqual(retired.hosted?.outbox, pending.hosted?.outbox)
+        XCTAssertTrue(retired.document.foods.contains { $0.id == food.id })
+        let marker = await source.marker
+        let commits = await client.commitCalls
+        let pushes = await mirror.pushes
+        XCTAssertTrue(marker)
+        XCTAssertTrue(commits.isEmpty)
+        XCTAssertEqual(pushes, 0)
     }
 
     func testExplicitDeviceKeyRecoveryKeepsStagedSnapshotAndMarker() async throws {
