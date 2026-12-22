@@ -214,6 +214,19 @@ export class HostedStore {
     return Promise.all(rows.results.map((row) => this.decode(owner, row)));
   }
 
+  async scanPage(owner: Owner, after: { kind: string; id: string }, kinds: readonly RecordKind[]) {
+    const rows = await this.db
+      .prepare(`WITH candidates AS (
+      SELECT * FROM hosted_records WHERE owner_id = ? AND (kind, record_id) > (?, ?)
+      AND kind IN (${kinds.map(() => '?').join(',')}) ORDER BY kind, record_id LIMIT 200
+    ), bounded AS (SELECT *, SUM(length(sealed)) OVER (ORDER BY kind, record_id) AS page_bytes FROM candidates)
+    SELECT kind, record_id, version, modified_at, sequence, batch_end, sealed FROM bounded
+    WHERE page_bytes <= 2000000 ORDER BY kind, record_id`)
+      .bind(owner.owner_id, after.kind, after.id, ...kinds)
+      .all<RecordRow>();
+    return Promise.all(rows.results.map((row) => this.decode(owner, row)));
+  }
+
   async manifestPage(owner: Owner, after: { kind: string; id: string }) {
     const rows = await this.db
       .prepare(`SELECT kind, record_id, version, modified_at, sequence, batch_end, digest_sealed FROM hosted_records
@@ -388,7 +401,7 @@ export class HostedStore {
           return committed.result;
         }
         if (error instanceof HostedJournalError) throw error;
-        if (current.sequence === owner.sequence)
+        if (guardValues(current).every((value, index) => value === guardValues(owner)[index]))
           throw new HostedJournalError(
             'execution_unconfirmed',
             'The hosted commit could not be confirmed. Retry the same request.'

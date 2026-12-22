@@ -25,9 +25,11 @@ import {
 import {
   cycleInput,
   dailyInput,
+  dayBounds,
   dailyNutritionForRecords,
   foodsInput,
   historyInput,
+  historyDays,
   listGoalCyclesFromRecords,
   nutritionHistoryFromRecords,
   searchSavedFoodsFromRecords,
@@ -237,7 +239,7 @@ async function scan(context: Context, kinds: readonly RecordKind[]) {
   let bytes = 0;
   let after = { kind: '', id: '' };
   while (scanned <= MAX_SCAN_RECORDS) {
-    const page = await context.store.recordPage(context.owner, after, kinds);
+    const page = await context.store.scanPage(context.owner, after, kinds);
     scanned += page.length;
     for (const record of page) {
       bytes += byteLength(record.payload ?? '');
@@ -249,7 +251,7 @@ async function scan(context: Context, kinds: readonly RecordKind[]) {
       if (record.payload !== null) records.push(publicRecord(asJournal(record)));
     }
     const last = page.at(-1);
-    if (page.length < 20 || !last) return records;
+    if (!last) return records;
     after = { kind: last.kind, id: last.id };
   }
   throw new HostedJournalError(
@@ -275,7 +277,8 @@ function writeTool<T>(
 ) {
   return {
     write: true as const,
-    run: (store: HostedStore, principal: HostedPrincipal, request: HostedToolRequest) => {
+    run: async (store: HostedStore, principal: HostedPrincipal, request: HostedToolRequest) => {
+      requireMcp(await store.authority(principal), request, true);
       const input = schema.parse(request.args);
       return store.mutate(
         principal,
@@ -315,20 +318,22 @@ const tools = {
       input.offset
     )
   ),
-  get_daily_nutrition: readTool(dailyInput, async (context, input) =>
-    dailyNutritionForRecords(
+  get_daily_nutrition: readTool(dailyInput, async (context, input) => {
+    dayBounds(input);
+    return dailyNutritionForRecords(
       await scan(context, ['foodEntry', 'waterEntry', 'profile']),
       input,
       'hosted-journal'
-    )
-  ),
-  get_nutrition_history: readTool(historyInput, async (context, input) =>
-    nutritionHistoryFromRecords(
+    );
+  }),
+  get_nutrition_history: readTool(historyInput, async (context, input) => {
+    historyDays(input);
+    return nutritionHistoryFromRecords(
       await scan(context, ['foodEntry', 'waterEntry']),
       input,
       'hosted-journal'
-    )
-  ),
+    );
+  }),
   list_goal_cycles: readTool(cycleInput, async (context, input) =>
     boundOffsetPage(
       listGoalCyclesFromRecords(await scan(context, ['goalCycle']), input, 'hosted-journal'),
@@ -368,6 +373,7 @@ export class HostedJournalTools {
       owner.epoch === request.epoch &&
       owner.state === 'active' &&
       !owner.mcp_allowed &&
+      owner.consent_revision === request.consentRevision + 1 &&
       request.scopes.includes('calorie.read') &&
       request.scopes.includes('calorie.write')
     )

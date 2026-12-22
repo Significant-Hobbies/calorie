@@ -101,7 +101,7 @@ export async function dailyNutrition(
   return dailyNutritionForRecords(await allRecords(client, owner), input, 'private-icloud');
 }
 
-function dayBounds(input: z.infer<typeof dailyInput>) {
+export function dayBounds(input: z.infer<typeof dailyInput>) {
   const start = localMidnight(input.date, input.timezone);
   const end = localMidnight(addUtcDays(input.date, 1), input.timezone);
   if (start === null || end === null)
@@ -143,7 +143,7 @@ export function dailyNutritionForRecords(
   };
 }
 
-function historyDays(input: z.infer<typeof historyInput>) {
+export function historyDays(input: z.infer<typeof historyInput>) {
   const start = localMidnight(input.start, input.timezone);
   const end = localMidnight(addUtcDays(input.end, 1), input.timezone);
   const days = Math.round((Date.parse(input.end) - Date.parse(input.start)) / 86400000) + 1;

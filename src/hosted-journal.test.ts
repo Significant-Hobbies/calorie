@@ -645,6 +645,78 @@ describe('isolated hosted journal SQL authority', () => {
     ).toBe('active');
   });
 
+  it('keeps unrelated grants independent during concurrent commits and rejects stale revoke retries', async () => {
+    const other = {
+      ...principal,
+      subject: 'google-oauth2|cross-grant',
+      appleOwnerFingerprint: 'd'.repeat(64),
+    };
+    const current = await qualify(other);
+    const authorization = await bearer('calorie.read calorie.write', other.subject);
+    const newId = crypto.randomUUID();
+    const revoke = { epoch: current.epoch, nativeRevision: current.nativeRevision };
+    const write = {
+      authorization,
+      epoch: current.epoch,
+      consentRevision: current.consentRevision,
+      tool: 'create_journal_record',
+      args: { kind: 'food', id: newId, data: food, confirm: true },
+    };
+    const [writeResult, revokeResult] = await Promise.all([
+      rpc.tool(other, write),
+      rpc.revokeNative(other, revoke),
+    ]);
+    expect(writeResult).toMatchObject({ ok: true, state: 'applied' });
+    const revoked = revokeResult.ok
+      ? revokeResult.data
+      : unwrap(await rpc.revokeNative(other, revoke));
+    expect(revoked.nativeAllowed).toBe(false);
+    expect(
+      await rpc.revokeNative(other, { ...revoke, nativeRevision: revoke.nativeRevision - 1 })
+    ).toMatchObject({ ok: false });
+    const recovered = unwrap(
+      await rpc.reauthorizeNative(other, {
+        epoch: current.epoch,
+        expectedNativeRevision: revoked.nativeRevision,
+        recoveryId: '6'.repeat(64),
+      })
+    );
+    const commitId = crypto.randomUUID();
+    const nativeCommit = {
+      epoch: current.epoch,
+      nativeRevision: recovered.nativeRevision,
+      requestId: crypto.randomUUID(),
+      mutations: [
+        {
+          kind: 'waterEntry' as const,
+          id: commitId,
+          expectedVersion: null,
+          payload: JSON.stringify({
+            id: commitId.toUpperCase(),
+            recordType: 'waterEntry',
+            timestamp: stamp,
+            millilitres: 100,
+          }),
+        },
+      ],
+    };
+    const mcpRevoke = {
+      authorization,
+      epoch: current.epoch,
+      consentRevision: current.consentRevision,
+    };
+    const [commitResult, mcpResult] = await Promise.all([
+      rpc.nativeCommit(other, nativeCommit),
+      rpc.revokeMcp(other, mcpRevoke),
+    ]);
+    expect(commitResult).toMatchObject({ ok: true });
+    const mcp = mcpResult.ok ? mcpResult.data : unwrap(await rpc.revokeMcp(other, mcpRevoke));
+    expect(mcp.mcpAllowed).toBe(false);
+    expect(
+      await rpc.revokeMcp(other, { ...mcpRevoke, consentRevision: mcpRevoke.consentRevision - 1 })
+    ).toMatchObject({ ok: false, error: { code: 'consent_changed' } });
+  });
+
   it('fences aborted migrations and revocations while allowing explicit grant recovery', async () => {
     const other = {
       ...principal,

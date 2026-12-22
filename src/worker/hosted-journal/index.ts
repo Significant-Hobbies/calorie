@@ -50,6 +50,18 @@ async function result<T>(action: () => Promise<T>, uncertain = false) {
   }
 }
 
+const principalSchema = z.strictObject({
+  issuer: z.string(),
+  subject: z.string(),
+  appleOwnerFingerprint: z.string(),
+});
+const delegatedSchema = z.strictObject({
+  authorization: z.string().max(16_384),
+  epoch: z.uuid(),
+  consentRevision: z.number().int().positive().safe(),
+});
+const toolSchema = delegatedSchema.extend({ tool: z.string().min(1).max(100), args: z.unknown() });
+
 type NativeGrant = { epoch: string; nativeRevision: number };
 type DelegatedGrant = { authorization: string; epoch: string; consentRevision: number };
 type AuthEnvironment = Pick<AuthBindings, 'AUTH0_ISSUER' | 'AUTH0_MCP_AUDIENCE'>;
@@ -73,12 +85,14 @@ export class HostedJournalRpc {
   }
 
   private verifiedNative(principal: HostedPrincipal) {
+    principalSchema.parse(principal);
     if (principal.issuer !== this.auth.AUTH0_ISSUER)
       throw new HostedJournalError('account_mismatch', 'The linked issuer is not authorized.');
     return principal;
   }
 
   private async scopes(principal: HostedPrincipal, authorization: string) {
+    this.verifiedNative(principal);
     const token = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/u.exec(
       authorization
     )?.[1];
@@ -129,7 +143,7 @@ export class HostedJournalRpc {
 
   async tool(principal: HostedPrincipal, input: DelegatedGrant & { tool: string; args: unknown }) {
     try {
-      const { authorization, ...request } = input;
+      const { authorization, ...request } = toolSchema.parse(input);
       const scopes = await this.scopes(principal, authorization);
       const response = await this.tools.tool(principal, { ...request, scopes });
       return { ok: true as const, ...response };
@@ -139,7 +153,7 @@ export class HostedJournalRpc {
         'update_journal_record',
         'delete_journal_record',
         'log_saved_food',
-      ].includes(input.tool);
+      ].includes(input?.tool ?? '');
       const safe = safeError(error, uncertain);
       return {
         ok: false as const,
@@ -154,7 +168,7 @@ export class HostedJournalRpc {
 
   revokeMcp(principal: HostedPrincipal, input: DelegatedGrant) {
     return result(async () => {
-      const { authorization, ...request } = input;
+      const { authorization, ...request } = delegatedSchema.parse(input);
       return this.tools.revokeMcp(principal, {
         ...request,
         scopes: await this.scopes(principal, authorization),

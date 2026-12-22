@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { describeJournalSchema, journalName } from '../icloud-records';
 import {
   byteLength,
@@ -19,7 +20,18 @@ import {
 import { sha256 } from './crypto';
 import { authorityResult, type HostedStore, newRecord, type Owner } from './store';
 
-type NativeGrant = { epoch: string; nativeRevision: number };
+const nativeGrant = z.object({
+  epoch: z.uuid(),
+  nativeRevision: z.number().int().positive().safe(),
+});
+const strictGrant = z.strictObject(nativeGrant.shape);
+const migrationId = z.strictObject({ migrationId: z.string().regex(/^[0-9a-f]{64}$/u) });
+const recoveryInput = z.strictObject({
+  epoch: z.uuid(),
+  expectedNativeRevision: z.number().int().positive().safe(),
+  recoveryId: z.string().regex(/^[0-9a-f]{64}$/u),
+});
+type NativeGrant = z.infer<typeof nativeGrant>;
 
 function checkEpoch(owner: Owner, epoch: string) {
   if (owner.epoch !== epoch)
@@ -53,13 +65,17 @@ export class NativeHostedJournal {
   constructor(private readonly store: HostedStore) {}
 
   async prepare(principal: HostedPrincipal, input: { migrationId: string }) {
-    return authorityResult(await this.store.prepare(principal, input.migrationId));
+    return authorityResult(
+      await this.store.prepare(principal, migrationId.parse(input).migrationId)
+    );
   }
   async authority(principal: HostedPrincipal) {
     return authorityResult(await this.store.authority(principal));
   }
 
   async stage(principal: HostedPrincipal, raw: StageInput & { nativeRevision: number }) {
+    const grant = nativeGrant.parse(raw);
+    checkNative(await this.store.authority(principal), grant, 'staging');
     const { nativeRevision, ...request } = raw;
     const input = stageInput.parse(request);
     validateBatch(input.records);
@@ -120,9 +136,11 @@ export class NativeHostedJournal {
   }
 
   async activate(principal: HostedPrincipal, raw: ManifestInput & { nativeRevision: number }) {
+    const grant = nativeGrant.parse(raw);
+    const owner = await this.store.authority(principal);
+    checkNative(owner, grant, owner.state === 'active' ? 'active' : 'staging');
     const { nativeRevision, ...request } = raw;
     const input = manifestInput.parse(request);
-    const owner = await this.store.authority(principal);
     if (owner.state === 'active') {
       checkNative(owner, { epoch: input.epoch, nativeRevision }, 'active');
       if (owner.manifest_count !== input.count || owner.manifest_digest !== input.digest)
@@ -139,6 +157,8 @@ export class NativeHostedJournal {
     principal: HostedPrincipal,
     raw: NativeCommitInput & { nativeRevision: number }
   ) {
+    const grant = nativeGrant.parse(raw);
+    checkNative(await this.store.authority(principal), grant, 'active');
     const { nativeRevision, ...request } = raw;
     const input = nativeCommitInput.parse(request);
     validateBatch(input.mutations);
@@ -175,9 +195,11 @@ export class NativeHostedJournal {
   }
 
   async changes(principal: HostedPrincipal, raw: ChangesInput & { nativeRevision: number }) {
+    const grant = nativeGrant.parse(raw);
+    const owner = await this.store.authority(principal);
+    checkNative(owner, grant, 'active');
     const { nativeRevision, ...request } = raw;
     const input = changesInput.parse(request);
-    const owner = await this.store.authority(principal);
     checkNative(owner, { epoch: input.epoch, nativeRevision }, 'active');
     if (input.cursor > owner.sequence)
       throw new HostedJournalError('invalid_input', 'The hosted journal cursor is invalid.');
@@ -206,10 +228,12 @@ export class NativeHostedJournal {
     return { changes, nextCursor, hasMore: nextCursor < owner.sequence };
   }
 
-  async abort(principal: HostedPrincipal, input: NativeGrant) {
+  async abort(principal: HostedPrincipal, raw: NativeGrant) {
+    const input = strictGrant.parse(raw);
     const owner = await this.store.authority(principal);
     checkEpoch(owner, input.epoch);
-    if (owner.state === 'cancelled') return authorityResult(owner);
+    if (owner.state === 'cancelled' && owner.native_revision === input.nativeRevision + 1)
+      return authorityResult(owner);
     checkNative(owner, input, 'staging');
     await this.store.abort(owner);
     return this.authority(principal);
@@ -219,15 +243,22 @@ export class NativeHostedJournal {
     principal: HostedPrincipal,
     input: { epoch: string; expectedNativeRevision: number; recoveryId: string }
   ) {
+    const parsed = recoveryInput.parse(input);
     const owner = await this.store.authority(principal);
-    checkEpoch(owner, input.epoch);
-    return this.store.reauthorizeNative(owner, input.expectedNativeRevision, input.recoveryId);
+    checkEpoch(owner, parsed.epoch);
+    return this.store.reauthorizeNative(owner, parsed.expectedNativeRevision, parsed.recoveryId);
   }
 
-  async revokeNative(principal: HostedPrincipal, input: NativeGrant) {
+  async revokeNative(principal: HostedPrincipal, raw: NativeGrant) {
+    const input = strictGrant.parse(raw);
     const owner = await this.store.authority(principal);
     checkEpoch(owner, input.epoch);
-    if (!owner.native_allowed) return authorityResult(owner);
+    if (
+      owner.state === 'active' &&
+      !owner.native_allowed &&
+      owner.native_revision === input.nativeRevision + 1
+    )
+      return authorityResult(owner);
     checkNative(owner, input, 'active');
     await this.store.revoke(owner, 'native');
     return this.authority(principal);
