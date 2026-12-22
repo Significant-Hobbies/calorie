@@ -572,20 +572,7 @@ final class AppModel {
                 try await mirror.repullAll()
             }
             try await cloudOwner?.prepare(mayBind: mayBindCloud || confirmExistingJournal)
-            if let hostedFence, try await hostedFence.markerExists() {
-                let fingerprint = try await hostedFence.verifiedFingerprint()
-                guard pass.generation == storeGeneration else { return }
-                await acquireLocalWrite()
-                defer { releaseLocalWrite() }
-                guard hostedState == nil, pass.generation == storeGeneration else { return }
-                var recovery = HostedJournalState(phase: .recovering, ownerFingerprint: fingerprint)
-                recovery.recoveryDocument = document
-                try await saveHosted(recovery, document: document)
-                needsCloudConfirmation = false
-                cloudNotice = "Connect this device to your hosted journal in You."
-                invalidateSyncPasses()
-                return
-            }
+            if try await discoverHostedAuthority(generation: pass.generation) { return }
             guard pass.generation == storeGeneration else { return }
             pausedForCloudOwner = false
             needsCloudConfirmation = false
@@ -606,6 +593,22 @@ final class AppModel {
         } catch {
             await handleSyncFailure(error, generation: pass.generation, withinMCPCommand: withinMCPCommand)
         }
+    }
+
+    private func discoverHostedAuthority(generation: UUID) async throws -> Bool {
+        guard let hostedFence, try await hostedFence.markerExists() else { return false }
+        let fingerprint = try await hostedFence.verifiedFingerprint()
+        guard generation == storeGeneration else { return true }
+        await acquireLocalWrite()
+        defer { releaseLocalWrite() }
+        guard hostedState == nil, generation == storeGeneration else { return true }
+        var recovery = HostedJournalState(phase: .recovering, ownerFingerprint: fingerprint)
+        recovery.recoveryDocument = document
+        try await saveHosted(recovery, document: document)
+        needsCloudConfirmation = false
+        cloudNotice = "Connect this device to your hosted journal in You."
+        invalidateSyncPasses()
+        return true
     }
 
     private func handleSyncFailure(_ error: Error, generation: UUID, withinMCPCommand: Bool) async {
@@ -1347,6 +1350,14 @@ final class AppModel {
             return
         }
         guard state.phase == .active, !hostedBusy else { throw HostedJournalError.confirmationRequired }
+        let changes = try await hostedChanges(previous: previous, candidate: candidate, state: state)
+        if !changes.isEmpty { try state.enqueue(changes) }
+        var next = candidate
+        next.syncState = hostedHasConflict ? .conflict : state.outbox.isEmpty ? candidate.syncState : .pending
+        try await saveHosted(state, document: next)
+    }
+
+    private func hostedChanges(previous: CalorieDocument, candidate: CalorieDocument, state: HostedJournalState) async throws -> [HostedJournalMutation] {
         let before = try await canonicalHostedRecords(previous)
         let after = try await canonicalHostedRecords(candidate)
         var changes: [HostedJournalMutation] = []
@@ -1357,10 +1368,7 @@ final class AppModel {
             let payload = try CalorieHostedWire.mergeNativeFields(raw: raw, before: before[key]?.payload, after: after[key]?.payload)
             changes.append(HostedJournalMutation(kind: identity.kind, id: identity.id, payload: payload, expectedVersion: nil))
         }
-        if !changes.isEmpty { try state.enqueue(changes) }
-        var next = candidate
-        next.syncState = hostedHasConflict ? .conflict : state.outbox.isEmpty ? candidate.syncState : .pending
-        try await saveHosted(state, document: next)
+        return changes
     }
 
     private func canonicalHostedRecords(_ source: CalorieDocument) async throws -> [String: HostedSnapshotRecord] {
@@ -1409,64 +1417,82 @@ final class AppModel {
         }
     }
 
+    private var canConnectHosted: Bool {
+        guard !hostedBusy, !isSyncing, !isSaving, !mcpCommandInProgress,
+              activeLocalMutations == 0, localCommandExclusions == 0 else { return false }
+        guard let state = hostedState else { return canStartHostedSetup }
+        return [.preparing, .staging, .recovering, .retired].contains(state.phase)
+    }
+
     /// The explicit local opt-in records a durable migration lock before the
     /// marker or enrollment request. No legacy source write runs during it.
     func connectHosted(ticket: String, confirmed: Bool) async {
-        let canConnect = hostedState.map { [HostedJournalState.Phase.preparing, .staging, .recovering, .retired].contains($0.phase) } ?? true
-        guard confirmed, canConnect, !hostedBusy, !isSyncing, !isSaving, !mcpCommandInProgress, let hostedFence,
-              activeLocalMutations == 0, localCommandExclusions == 0, (hostedState != nil || canStartHostedSetup) else { return }
+        guard confirmed, canConnectHosted, let hostedFence else { return }
         hostedBusy = true
         hostedNotice = nil
         invalidateSyncPasses()
         let generation = storeGeneration
         defer { hostedBusy = false }
         do {
-            let fingerprint = try await hostedFence.verifiedFingerprint()
-            if hostedState == nil {
-                var preparing = HostedJournalState(phase: .preparing, ownerFingerprint: fingerprint)
-                if try await hostedFence.markerExists(expected: fingerprint) {
-                    preparing.phase = .recovering
-                    preparing.recoveryDocument = document
-                }
-                try await saveHosted(preparing, document: document)
-            }
-            guard var state = hostedState, state.ownerFingerprint == fingerprint else { throw HostedJournalError.accountMismatch }
-            try await checkHostedOwner(state, generation: generation)
-            if state.phase == .preparing { try await hostedFence.create(expected: fingerprint) }
-            let identity = try await hostedClient.localIdentityStatus()
-            let authority: HostedJournalAuthority
-            switch identity {
-            case .notEnrolled:
-                authority = try await hostedClient.enroll(ticket: ticket, confirmed: true)
-            case .enrolled, .pendingEnrollment:
-                authority = try await hostedClient.authority()
-            case .disabled:
-                try await hostedClient.forgetRetiredEnrollment(confirmed: true)
-                authority = try await hostedClient.enroll(ticket: ticket, confirmed: true)
-            }
-            try await checkHostedOwner(state, generation: generation)
-            guard authority.isValid, authority.nativeAllowed,
-                  state.epoch == nil || state.epoch == authority.epoch else { throw HostedJournalError.accountMismatch }
-            state.epoch = authority.epoch
-            if authority.state == .active {
-                try await resumeActiveHosted(state, authority: authority)
-            } else if authority.state == .staging {
-                guard state.phase != .active && state.phase != .retired else { throw HostedJournalError.invalidResponse }
-                let recoveringWithoutSnapshot = state.phase == .recovering && state.migration == nil
-                state.phase = .staging
-                try await saveHosted(state, document: document)
-                if recoveringWithoutSnapshot {
-                    hostedNotice = "The original staged snapshot is on another device. Cancel this setup and finish iCloud sync before starting again."
-                } else {
-                    try await transferHostedSnapshot(generation: generation)
-                }
-            } else {
-                throw HostedJournalError.invalidResponse
-            }
+            let state = try await prepareHostedConnection(fence: hostedFence, generation: generation)
+            let authority = try await enrollOrResumeHosted(ticket: ticket)
+            try await acceptHostedAuthority(authority, current: state, generation: generation)
         } catch {
             hostedNotice = error.localizedDescription
         }
         if hostedState?.phase == .active || hostedState?.phase == .recovering { Task { await syncNow() } }
+    }
+
+    private func prepareHostedConnection(fence: any CalorieHostedSource, generation: UUID) async throws -> HostedJournalState {
+        let fingerprint = try await fence.verifiedFingerprint()
+        if hostedState == nil {
+            var preparing = HostedJournalState(phase: .preparing, ownerFingerprint: fingerprint)
+            if try await fence.markerExists(expected: fingerprint) {
+                preparing.phase = .recovering
+                preparing.recoveryDocument = document
+            }
+            try await saveHosted(preparing, document: document)
+        }
+        guard let state = hostedState, state.ownerFingerprint == fingerprint else { throw HostedJournalError.accountMismatch }
+        try await checkHostedOwner(state, generation: generation)
+        if state.phase == .preparing { try await fence.create(expected: fingerprint) }
+        return state
+    }
+
+    private func enrollOrResumeHosted(ticket: String) async throws -> HostedJournalAuthority {
+        switch try await hostedClient.localIdentityStatus() {
+        case .notEnrolled:
+            return try await hostedClient.enroll(ticket: ticket, confirmed: true)
+        case .enrolled, .pendingEnrollment:
+            return try await hostedClient.authority()
+        case .disabled:
+            try await hostedClient.forgetRetiredEnrollment(confirmed: true)
+            return try await hostedClient.enroll(ticket: ticket, confirmed: true)
+        }
+    }
+
+    private func acceptHostedAuthority(_ authority: HostedJournalAuthority, current: HostedJournalState, generation: UUID) async throws {
+        var state = current
+        try await checkHostedOwner(state, generation: generation)
+        guard authority.isValid, authority.nativeAllowed,
+              state.epoch == nil || state.epoch == authority.epoch else { throw HostedJournalError.accountMismatch }
+        state.epoch = authority.epoch
+        switch authority.state {
+        case .active:
+            try await resumeActiveHosted(state, authority: authority)
+        case .staging:
+            guard state.phase != .active && state.phase != .retired else { throw HostedJournalError.invalidResponse }
+            let recoveringWithoutSnapshot = state.phase == .recovering && state.migration == nil
+            state.phase = .staging
+            try await saveHosted(state, document: document)
+            if recoveringWithoutSnapshot {
+                hostedNotice = "The original staged snapshot is on another device. Cancel this setup and finish iCloud sync before starting again."
+            } else {
+                try await transferHostedSnapshot(generation: generation)
+            }
+        case .frozen, .cancelled:
+            throw HostedJournalError.invalidResponse
+        }
     }
 
     private func resumeActiveHosted(_ current: HostedJournalState, authority: HostedJournalAuthority) async throws {
