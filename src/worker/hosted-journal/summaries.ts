@@ -8,8 +8,9 @@ import {
   type historyInput,
   historyDays,
 } from '../icloud-nutrition';
-import { addUtcDays, localMidnight } from '../mcp';
+import { addUtcDays } from '../mcp';
 import { byteLength, HostedJournalError, nativeSchemas } from './contract';
+import { dateKeyFormatter } from '../http';
 import { nativeDailySummary, type ScoreFood } from './native-summary';
 import { type Context, lookup, scanRecords } from './records';
 
@@ -34,14 +35,16 @@ function recordedAt(record: JournalRecord) {
 
 /** Only the requested day and last prior food are needed for daily totals and
  * completed fasting. Discard history while reading encrypted kind-index pages. */
-async function dailyRecords(context: Context, bounds: ReturnType<typeof dayBounds>) {
+async function dailyRecords(context: Context, input: z.infer<typeof dailyInput>) {
   const selected: JournalRecord[] = [];
   let bytes = 0;
   let previous: JournalRecord | null = null;
   let previousAt = -Infinity;
+  const formatter = dateKeyFormatter(input.timezone);
   for await (const record of scanRecords(context, ['foodEntry', 'waterEntry'])) {
     const time = recordedAt(record);
-    if (time >= bounds.start && time < bounds.end) {
+    const date = formatter.format(time);
+    if (date === input.date) {
       const item = publicRecord(record);
       bytes += byteLength(JSON.stringify(item));
       if (bytes > MAX_DAY_BYTES)
@@ -50,7 +53,7 @@ async function dailyRecords(context: Context, bounds: ReturnType<typeof dayBound
           'The selected day exceeds the response limit. Use paginated record reads.'
         );
       selected.push(item);
-    } else if (record.kind === 'foodEntry' && time < bounds.start && time > previousAt) {
+    } else if (record.kind === 'foodEntry' && date < input.date && time > previousAt) {
       previous = publicRecord(record);
       previousAt = time;
     }
@@ -95,9 +98,12 @@ async function activeCycle(context: Context) {
 }
 
 export async function hostedDailyNutrition(context: Context, input: z.infer<typeof dailyInput>) {
-  const bounds = dayBounds(input);
-  const { selected, previous } = await dailyRecords(context, bounds);
-  const entries = selected.filter((record) => record.kind === 'foodEntry').map(nativeEntry);
+  dayBounds(input);
+  const { selected, previous } = await dailyRecords(context, input);
+  const entries = selected
+    .filter((record) => record.kind === 'foodEntry')
+    .map(nativeEntry)
+    .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
   const profileRecord = await lookup(context, 'profile', journalName('profile').id);
   if (!profileRecord?.data)
     throw new HostedJournalError('invalid_record', 'The journal profile is unavailable.');
@@ -171,19 +177,9 @@ export async function hostedNutritionHistory(
     })
   );
   if (count) {
-    const start = localMidnight(addUtcDays(input.start, input.offset), input.timezone);
-    const end = localMidnight(addUtcDays(input.start, input.offset + count), input.timezone);
-    if (start === null || end === null)
-      throw new HostedJournalError('invalid_input', 'Choose a valid local day range.');
-    const formatter = new Intl.DateTimeFormat('en-CA', {
-      timeZone: input.timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    });
+    const formatter = dateKeyFormatter(input.timezone);
     for await (const record of scanRecords(context, ['foodEntry', 'waterEntry'])) {
       const time = recordedAt(record);
-      if (time < start || time >= end) continue;
       const total = totals.get(formatter.format(time));
       if (total) accumulate(total, record);
     }

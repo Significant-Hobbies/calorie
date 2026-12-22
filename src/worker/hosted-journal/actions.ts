@@ -10,6 +10,7 @@ import {
 } from '../icloud-records';
 import { dailyInput, dayBounds } from '../icloud-nutrition';
 import { HostedJournalError } from './contract';
+import { dateKeyFormatter } from '../http';
 import { asJournal, type Context, lookup, recordWrite, scanRecords } from './records';
 
 const uuid = z
@@ -28,19 +29,19 @@ export const dailyContextInput = confirmedDay.extend({
 });
 export const routineCheckInInput = confirmedDay.extend({ routineId: uuid, completed: z.boolean() });
 
-type DayBounds = ReturnType<typeof dayBounds>;
 async function recordsOnDay(
   context: Context,
   kind: 'weightEntry' | 'checkIn',
-  bounds: DayBounds,
+  day: { date: string; timezone: string },
   routineId?: string
 ) {
   const matches: JournalRecord[] = [];
+  const formatter = dateKeyFormatter(day.timezone);
   for await (const record of scanRecords(context, [kind])) {
     const timestamp = Date.parse(String(record.data?.date));
     if (!Number.isFinite(timestamp))
       throw new HostedJournalError('invalid_record', 'The journal day is invalid.');
-    if (timestamp < bounds.start || timestamp >= bounds.end) continue;
+    if (formatter.format(timestamp) !== day.date) continue;
     if (routineId && String(record.data?.routineID).toLowerCase() !== routineId) continue;
     matches.push(record);
     if (matches.length > MAX_BATCH_RECORDS)
@@ -81,7 +82,7 @@ function replaceRecord(
 
 export async function setDailyContext(context: Context, input: z.infer<typeof dailyContextInput>) {
   const bounds = dayBounds(input);
-  const current = await recordsOnDay(context, 'weightEntry', bounds);
+  const current = await recordsOnDay(context, 'weightEntry', input);
   const weights = current.map((record) => recordWrite('weightEntry', record.id, null, record));
   const weight =
     input.weightKilograms === null
@@ -128,7 +129,7 @@ export async function setRoutineCheckIn(
   const routine = await lookup(context, 'routine', input.routineId);
   if (!routine?.data || (input.completed && routine.data.isArchived))
     throw new HostedJournalError('not_found', 'Choose an active routine.');
-  const matches = await recordsOnDay(context, 'checkIn', bounds, input.routineId);
+  const matches = await recordsOnDay(context, 'checkIn', input, input.routineId);
   const result = {
     routineId: input.routineId,
     date: input.date,

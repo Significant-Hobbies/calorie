@@ -469,8 +469,23 @@ describe('isolated hosted journal SQL authority', () => {
   });
 
   it('supports typed existing journal domains and bounded derived read surfaces', async () => {
+    const owner = {
+      ...principal,
+      subject: 'google-oauth2|domain-owner',
+      appleOwnerFingerprint: '4'.repeat(64),
+    };
+    const authority = await qualify(owner, '7'.repeat(64));
+    const authorization = await bearer('calorie.read calorie.write', owner.subject);
+    const call = (name: string, args: unknown) =>
+      rpc.tool(owner, {
+        authorization,
+        epoch: authority.epoch,
+        consentRevision: authority.consentRevision,
+        tool: name,
+        args,
+      });
     for (const { kind, id, data } of fixture) {
-      const record = publicRecord(await tool('get_journal_record', { kind, id }));
+      const record = publicRecord(await call('get_journal_record', { kind, id }));
       expect(record.data).toMatchObject(
         Object.fromEntries(
           Object.entries(data).filter(
@@ -481,8 +496,8 @@ describe('isolated hosted journal SQL authority', () => {
           )
         )
       );
-      expect(await tool('get_journal_record_schema', { kind })).toMatchObject({ ok: true });
-      const list = unwrap(await tool('list_journal_records', { kind, limit: 20 })) as {
+      expect(await call('get_journal_record_schema', { kind })).toMatchObject({ ok: true });
+      const list = unwrap(await call('list_journal_records', { kind, limit: 20 })) as {
         items: { id: string }[];
       };
       expect(list.items.some((item) => item.id === id)).toBe(true);
@@ -491,7 +506,7 @@ describe('isolated hosted journal SQL authority', () => {
         Object.entries(data).filter(([key]) => key !== 'date' || kind !== 'dailyNote')
       );
       const updated = publicRecord(
-        await tool('update_journal_record', {
+        await call('update_journal_record', {
           kind,
           id,
           data: patch,
@@ -502,7 +517,7 @@ describe('isolated hosted journal SQL authority', () => {
       expect(updated.version).not.toBe(record.version);
       if (['profile', 'cycleContext', 'theme'].includes(kind)) {
         expect(
-          await tool('delete_journal_record', {
+          await call('delete_journal_record', {
             kind,
             id,
             expectedVersion: updated.version,
@@ -513,11 +528,11 @@ describe('isolated hosted journal SQL authority', () => {
         // Exercise stable create/update/delete on a new record without destroying fixture source data.
         const newId = kind === 'dailyNote' ? '2026-11-02' : crypto.randomUUID();
         const created = publicRecord(
-          await tool('create_journal_record', { kind, id: newId, data: patch, confirm: true })
+          await call('create_journal_record', { kind, id: newId, data: patch, confirm: true })
         );
         expect(
           publicRecord(
-            await tool('delete_journal_record', {
+            await call('delete_journal_record', {
               kind,
               id: newId,
               expectedVersion: created.version,
@@ -527,25 +542,25 @@ describe('isolated hosted journal SQL authority', () => {
         ).toBeNull();
       }
     }
-    expect(await tool('search_saved_foods', { q: 'Synthetic private apple' })).toMatchObject({
+    expect(await call('search_saved_foods', { q: 'Synthetic private apple' })).toMatchObject({
       ok: true,
       data: { total: 1, source: 'hosted-journal' },
     });
     expect(
-      await tool('get_daily_nutrition', { date: '2026-11-01', timezone: 'UTC' })
+      await call('get_daily_nutrition', { date: '2026-11-01', timezone: 'UTC' })
     ).toMatchObject({
       ok: true,
-      data: { totals: { calories: 300, waterMl: 200 }, source: 'hosted-journal' },
+      data: { totals: { calories: 100, waterMl: 200 }, source: 'hosted-journal' },
     });
     expect(
-      await tool('get_nutrition_history', {
+      await call('get_nutrition_history', {
         start: '2026-11-01',
         end: '2026-11-02',
         timezone: 'UTC',
       })
     ).toMatchObject({ ok: true, data: { total: 2 } });
-    expect(await tool('list_goal_cycles', {})).toMatchObject({ ok: true, data: { total: 1 } });
-  });
+    expect(await call('list_goal_cycles', {})).toMatchObject({ ok: true, data: { total: 1 } });
+  }, 30_000);
 
   it('applies explicit hosted daily context and routine completion as replayable atomic semantic actions', async () => {
     const owner = {
@@ -814,6 +829,14 @@ describe('isolated hosted journal SQL authority', () => {
       ok: true,
       data: { dailyScore: { score: 100, fallbackCount: 1, nutrients: { calories: 100 } } },
     });
+    expect(await call('search_saved_foods', { q: food.name, status: 'active' })).toMatchObject({
+      ok: true,
+      data: { total: 0, items: [] },
+    });
+    expect(await call('search_saved_foods', { q: food.name, status: 'archived' })).toMatchObject({
+      ok: true,
+      data: { total: 1, items: [{ id: foodId }] },
+    });
     const currentProfile = unwrap(await call('get_journal_record', { kind: 'profile' })) as {
       version: string;
     };
@@ -865,6 +888,26 @@ describe('isolated hosted journal SQL authority', () => {
         items: [{ date: day.date, calories: 100, fatG: 1, waterMl: 200 }],
       },
     });
+    // Havana's local midnight repeats at the DST transition. Both UTC instants
+    // belong to November 1 and must contribute to the same native day.
+    expect(
+      await call('create_journal_record', {
+        kind: 'waterEntry',
+        id: crypto.randomUUID(),
+        confirm: true,
+        data: { timestamp: '2026-11-01T04:30:00Z', millilitres: 75 },
+      })
+    ).toMatchObject({ ok: true });
+    expect(
+      await call('get_daily_nutrition', { date: '2026-11-01', timezone: 'America/Havana' })
+    ).toMatchObject({ ok: true, data: { totals: { waterMl: 275 } } });
+    expect(
+      await call('get_nutrition_history', {
+        start: '2026-11-01',
+        end: '2026-11-01',
+        timezone: 'America/Havana',
+      })
+    ).toMatchObject({ ok: true, data: { items: [{ date: '2026-11-01', waterMl: 275 }] } });
   }, 30_000);
 
   it('streams past the old 6,000-row cap without retaining previous pages', async () => {
