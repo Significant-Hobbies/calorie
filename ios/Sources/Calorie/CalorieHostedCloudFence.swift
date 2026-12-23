@@ -45,11 +45,9 @@ actor CalorieHostedCloudFence: CalorieHostedSource {
     }
 
     func verifiedFingerprint(mayBind: Bool = false) async throws -> String {
+        // Return the same freshly looked-up identity that was checked against
+        // the persisted native owner binding, without re-querying CloudKit.
         try await owner.prepare(mayBind: mayBind)
-        let value = try await container.userRecordID().recordName
-        let fingerprint = CalorieCloudOwner.fingerprint(for: value)
-        try await owner.prepare(mayBind: false, expectedFingerprint: fingerprint)
-        return fingerprint
     }
 
     func markerExists(expected: String? = nil) async throws -> Bool {

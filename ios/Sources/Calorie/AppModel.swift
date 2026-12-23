@@ -28,6 +28,8 @@ final class AppModel {
     private(set) var isRestoringCloud = false
     private var isOpeningJournal = false
     private(set) var isSyncing = false
+    private var hostedSyncShowsProgress = false
+    var showsSyncProgress: Bool { isSyncing && (hostedState == nil || hostedSyncShowsProgress) }
     private(set) var forceCalorieOnboarding = false
     private(set) var mcpRenewalNotice: String?
     private(set) var mcpRenewalForegroundActive = false
@@ -103,7 +105,7 @@ final class AppModel {
     }
 
     var cloudStatusText: String {
-        if isSyncing { return "Syncing" }
+        if showsSyncProgress { return "Syncing" }
         if let hostedState {
             switch hostedState.phase {
             case .active: return document.syncState == .conflict ? "Conflict needs attention" : CalorieSyncStatusCopy.text(for: document.syncState)
@@ -545,7 +547,7 @@ final class AppModel {
     func syncNow(confirmExistingJournal: Bool = false) async {
         guard !hostedBusy else { return }
         if hostedState != nil {
-            if isSyncing { syncRequestedAfterMutation = true; return }
+            if isSyncing { hostedSyncShowsProgress = true; return }
             await synchronizeHosted()
             return
         }
@@ -1411,11 +1413,15 @@ final class AppModel {
     }
 
     private func checkHostedOwner(_ state: HostedJournalState, generation: UUID) async throws {
+        try Task.checkCancellation()
+        let foregroundGeneration = mcpRenewalForegroundGeneration
         guard cloudAccessEnabled, mcpRenewalForegroundActive, generation == storeGeneration, let hostedFence,
               try await hostedFence.verifiedFingerprint() == state.ownerFingerprint,
-              generation == storeGeneration, hostedState?.ownerFingerprint == state.ownerFingerprint else {
+              generation == storeGeneration, foregroundGeneration == mcpRenewalForegroundGeneration,
+              hostedState?.ownerFingerprint == state.ownerFingerprint else {
             throw HostedJournalError.accountMismatch
         }
+        try Task.checkCancellation()
     }
 
     private var canConnectHosted: Bool {
@@ -1817,42 +1823,96 @@ final class AppModel {
     }
 
 
-    private func synchronizeHosted() async {
+    /// Routine status checks keep the settled UI visible. Real changes, pending
+    /// edits and manual refreshes show progress while the same exclusive pass runs.
+    func checkHostedInForeground() async {
+        await synchronizeHosted(showProgress: false)
+    }
+
+    private func synchronizeHosted(showProgress: Bool = true) async {
         guard shouldSyncHosted, !hostedBusy, !isSyncing, !isReplacingStore, let initial = hostedState else { return }
         isSyncing = true
+        hostedSyncShowsProgress = showProgress || initial.phase != .active || !initial.outbox.isEmpty
         syncRequestedAfterMutation = false
         let generation = storeGeneration
         defer {
             isSyncing = false
-            if syncRequestedAfterMutation, shouldSyncHosted {
+            hostedSyncShowsProgress = false
+            if syncRequestedAfterMutation, shouldSyncHosted, generation == storeGeneration {
                 syncRequestedAfterMutation = false
-                Task { await syncNow() }
+                if hostedPendingCount > 0, !hostedHasConflict { Task { await syncNow() } }
             }
         }
         do {
-            try await checkHostedOwner(initial, generation: generation)
-            let signer = try await requireHostedSigner(initial)
-            let authority = try await hostedClient.authority()
-            guard authority.isValid, authority.epoch == initial.epoch, authority.state == .active else { throw HostedJournalError.invalidResponse }
-            if !authority.nativeAllowed {
-                try await retireHostedCopy(epoch: authority.epoch, generation: generation)
-                throw HostedJournalError.nativeAccessDisabled
-            }
-            try await updateHostedConsent(authority, generation: generation, signer: signer)
-            try await pullHostedChanges(generation: generation)
-            for _ in 0..<20 {
-                guard try await flushHostedBatch(generation: generation) else { break }
-            }
-            try await pullHostedChanges(generation: generation)
+            guard try await runHostedPass(initial, generation: generation) else { return }
+            guard generation == storeGeneration, shouldSyncHosted, !Task.isCancelled else { return }
             hostedNotice = hostedHasConflict ? "A hosted record changed elsewhere. Review the pending edits before retrying." : nil
         } catch {
-            guard generation == storeGeneration else { return }
-            let identity = try? await hostedClient.localIdentityStatus()
-            if let epoch = initial.epoch, error is CalorieHostedReplicaError || identity == .disabled || identity == .notEnrolled {
-                try? await retireHostedCopy(epoch: epoch, generation: generation)
-            }
-            hostedNotice = error.localizedDescription
+            await handleHostedSyncFailure(error, epoch: initial.epoch, generation: generation)
         }
+    }
+
+    private func handleHostedSyncFailure(_ error: Error, epoch: String?, generation: UUID) async {
+        guard generation == storeGeneration, shouldSyncHosted, !Task.isCancelled else { return }
+        let identity = try? await hostedClient.localIdentityStatus()
+        guard generation == storeGeneration, shouldSyncHosted, !Task.isCancelled else { return }
+        if let epoch, error is CalorieHostedReplicaError || identity == .disabled || identity == .notEnrolled {
+            try? await retireHostedCopy(epoch: epoch, generation: generation)
+        }
+        hostedNotice = error.localizedDescription
+        try? await settleHostedStatus(generation: generation, failed: true)
+    }
+
+    private func runHostedPass(_ initial: HostedJournalState, generation: UUID) async throws -> Bool {
+        try await checkHostedOwner(initial, generation: generation)
+        let signer = try await requireHostedSigner(initial)
+        let authority = try await hostedClient.authority()
+        try await checkHostedOwner(initial, generation: generation)
+        guard authority.isValid, authority.epoch == initial.epoch, authority.state == .active,
+              authority.sequence >= initial.cursor else { throw HostedJournalError.invalidResponse }
+        if !authority.nativeAllowed {
+            try await retireHostedCopy(epoch: authority.epoch, generation: generation)
+            hostedNotice = HostedJournalError.nativeAccessDisabled.localizedDescription
+            return false
+        }
+        try await updateHostedConsent(authority, generation: generation, signer: signer)
+        // The authenticated authority sequence is the change feed's high
+        // water mark. No new page is needed when our active replica is current.
+        if initial.phase == .recovering || initial.cursor < authority.sequence {
+            hostedSyncShowsProgress = true
+            guard try await pullHostedChanges(generation: generation, minimumSequence: authority.sequence) else { return false }
+        }
+        if hostedPendingCount > 0 { hostedSyncShowsProgress = true }
+        let hadConflict = hostedHasConflict
+        var committed = false
+        for _ in 0..<20 {
+            guard try await flushHostedBatch(generation: generation) else { break }
+            committed = true
+        }
+        // A new CAS conflict can reveal a concurrent remote commit too.
+        if committed || (!hadConflict && hostedHasConflict) {
+            let receiptSequence = hostedState?.records.values.map(\.sequence).max() ?? 0
+            guard try await pullHostedChanges(generation: generation, minimumSequence: max(authority.sequence, receiptSequence)) else { return false }
+        }
+        try await settleHostedStatus(generation: generation)
+        return true
+    }
+
+    private func settleHostedStatus(generation: UUID, failed: Bool = false) async throws {
+        await acquireLocalWrite()
+        defer { releaseLocalWrite() }
+        guard generation == storeGeneration, let state = hostedState, state.phase == .active else { return }
+        var next = document
+        if state.outbox.first?.conflict == true {
+            next.syncState = .conflict
+        } else if failed {
+            next.syncState = .failed
+        } else {
+            next.syncState = state.outbox.isEmpty ? .synced : .pending
+        }
+        guard next.syncState != document.syncState else { return }
+        if next.syncState == .synced { next.lastSyncedAt = .now }
+        try await saveHosted(state, document: next)
     }
 
     private func updateHostedConsent(_ authority: HostedJournalAuthority, generation: UUID, signer: String? = nil) async throws {
@@ -1904,17 +1964,19 @@ final class AppModel {
         try await saveHosted(state, document: document)
     }
 
-    private func pullHostedChanges(generation: UUID) async throws {
+    private func pullHostedChanges(generation: UUID, minimumSequence: Int64) async throws -> Bool {
         for _ in 0..<30 {
-            guard let state = hostedState, let epoch = state.epoch, state.phase == .active || state.phase == .recovering else { return }
+            guard let state = hostedState, let epoch = state.epoch, state.phase == .active || state.phase == .recovering else { return false }
             try await checkHostedOwner(state, generation: generation)
             let request = CalorieHostedWire.Changes(epoch: epoch, cursor: state.cursor, limit: 20)
             let data = try await hostedClient.request(.changes, payload: CalorieHostedWire.encode(request), confirmed: false)
             let page = try CalorieHostedWire.decode(CalorieHostedWire.Page.self, from: data)
             try await checkHostedOwner(state, generation: generation)
+            guard page.hasMore || page.nextCursor >= minimumSequence else { throw HostedJournalError.invalidResponse }
             try await acceptHostedPage(page, epoch: epoch, cursor: state.cursor, generation: generation)
-            if !page.hasMore { return }
+            if !page.hasMore { return true }
         }
+        return false
     }
 
     private func acceptHostedPage(_ page: CalorieHostedWire.Page, epoch: String, cursor: Int64, generation: UUID) async throws {
@@ -1943,6 +2005,7 @@ final class AppModel {
             state.recoveryRebuildPending = false
         }
         next.syncState = state.outbox.first?.conflict == true ? .conflict : state.outbox.isEmpty && !page.hasMore ? .synced : .pending
+        if page.changes.isEmpty, hostedState?.phase == state.phase, next.syncState == document.syncState { return }
         if next.syncState == .synced { next.lastSyncedAt = .now }
         try await saveHosted(state, document: next)
     }
@@ -2072,6 +2135,9 @@ final class AppModel {
         activeLocalMutations -= 1
         releaseLocalWrite()
         if activeLocalMutations == 0, syncRequestedAfterMutation {
+            // An active hosted pass drains the durable outbox or schedules one
+            // follow-up. Do not enqueue a redundant foreground status task.
+            if hostedState != nil, isSyncing { return }
             syncRequestedAfterMutation = false
             Task { await syncNow() }
         }
