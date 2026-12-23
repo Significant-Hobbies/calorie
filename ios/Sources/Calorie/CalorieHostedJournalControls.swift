@@ -7,6 +7,7 @@ struct CalorieHostedJournalControls: View {
     @State private var ticket = ""
     @State private var showConnect = false
     @State private var showCancel = false
+    @State private var showResetKey = false
     @State private var showDisconnect = false
     @State private var showConflict = false
     @State private var showErase = false
@@ -78,9 +79,13 @@ struct CalorieHostedJournalControls: View {
                     Button(model.hostedState == nil ? "Connect hosted journal" : "Resume hosted connection") { showConnect = true }
                         .frame(minHeight: 44)
                         .disabled(model.hostedBusy || model.isSyncing || model.isSaving || (model.hostedState == nil && ticket.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
-                    if let state = model.hostedState, state.epoch != nil, state.phase == .staging || state.phase == .preparing {
+                    if let state = model.hostedState, state.phase == .staging || state.phase == .preparing {
                         Button("Cancel hosted setup", role: .destructive) { showCancel = true }
                             .frame(minHeight: 44).disabled(model.hostedBusy)
+                    }
+                    if model.hostedState != nil {
+                        Button("Reset device key for recovery") { showResetKey = true }
+                            .frame(minHeight: 44).disabled(model.hostedBusy || model.isSyncing || model.isSaving)
                     }
                 }
             }
@@ -123,6 +128,12 @@ struct CalorieHostedJournalControls: View {
             Button("Continue setup", role: .cancel) {}
         } message: {
             Text("The staged hosted copy is removed only after Calorie verifies it was never activated. Your original journal will remain available.")
+        }
+        .confirmationDialog("Reset this device’s hosted key?", isPresented: $showResetKey) {
+            Button("Reset device key", role: .destructive) { Task { await model.resetHostedKeyForRecovery(confirmed: true) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes this device’s signing key for recovery. Your journal, staged changes and source lock remain. Request a new hosted setup or recovery code from ChatGPT to reconnect.")
         }
         .confirmationDialog("Disconnect this device?", isPresented: $showDisconnect) {
             Button("Disconnect device", role: .destructive) { Task { await model.disconnectHostedDevice(confirmed: true) } }

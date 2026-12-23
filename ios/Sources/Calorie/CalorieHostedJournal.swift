@@ -4,13 +4,21 @@ import PersonalSyncKit
 
 protocol CalorieHostedTransport: Sendable {
     func localIdentityStatus() async throws -> HostedJournalIdentityStatus
-    func enroll(ticket: String, confirmed: Bool) async throws -> HostedJournalAuthority
+    func localDeviceID() async throws -> String?
+    func enroll(ticket: String, confirmed: Bool, beforeFinish: (@Sendable (String) async throws -> Void)?) async throws -> HostedJournalAuthority
     func authority() async throws -> HostedJournalAuthority
     func request(_ operation: HostedJournalOperation, payload: Data, confirmed: Bool) async throws -> Data
     func forgetRetiredEnrollment(confirmed: Bool) async throws
+    func resetLocalKeyForRecovery(confirmed: Bool) async throws
 }
 
 extension HostedJournalClient: CalorieHostedTransport {}
+
+enum CalorieHostedReplicaError: LocalizedError {
+    case signerChanged
+
+    var errorDescription: String? { "This device’s signing key changed. Recover your hosted journal to continue syncing." }
+}
 
 enum CalorieHostedWire {
     struct Stage: Codable {
