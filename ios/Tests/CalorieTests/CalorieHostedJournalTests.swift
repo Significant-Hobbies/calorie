@@ -825,11 +825,18 @@ final class CalorieHostedJournalTests: XCTestCase {
                 XCTAssertEqual(model.cloudStatusText, "Conflict needs attention")
                 XCTAssertFalse(model.showsSyncProgress)
             }
+            // A confirmation racing a newly started silent check must not
+            // disappear or mutate the conflicted durable batch.
+            await model.resolveHostedConflict(keepLocal: true, confirmed: true)
+            await MainActor.run { XCTAssertTrue(model.hostedConflictResolutionDeferred) }
         }
         await model.checkHostedInForeground()
+        XCTAssertTrue(model.hostedHasConflict)
+        XCTAssertTrue(model.hostedConflictResolutionDeferred)
         let afterConflictCheck = await client.commitCalls.count
         XCTAssertEqual(afterConflictCheck, beforeConflictCheck)
         await model.resolveHostedConflict(keepLocal: true, confirmed: true)
+        XCTAssertFalse(model.hostedConflictResolutionDeferred)
         for _ in 0..<100 where model.hostedPendingCount > 0 || model.isSyncing {
             if !model.isSyncing { await model.syncNow() }
             try await Task.sleep(for: .milliseconds(10))

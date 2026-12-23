@@ -43,6 +43,7 @@ final class AppModel {
     private(set) var hostedState: HostedJournalState?
     private(set) var hostedBusy = false
     private(set) var hostedNotice: String?
+    private(set) var hostedConflictResolutionDeferred = false
     @ObservationIgnored private var hostedTransport: (any CalorieHostedTransport)?
     private var hostedClient: any CalorieHostedTransport {
         if let hostedTransport { return hostedTransport }
@@ -2117,11 +2118,19 @@ final class AppModel {
     }
 
     func resolveHostedConflict(keepLocal: Bool, confirmed: Bool) async {
-        guard confirmed, hostedHasConflict, !hostedBusy, !isSyncing else { return }
+        guard confirmed, hostedHasConflict else { return }
+        guard !hostedBusy, !isSyncing else {
+            hostedConflictResolutionDeferred = true
+            return
+        }
+        hostedConflictResolutionDeferred = false
         await synchronizeHosted()
         await acquireLocalWrite()
         defer { releaseLocalWrite() }
-        guard !hostedBusy, !isSyncing, var state = hostedState, state.phase == .active, let first = state.outbox.first, first.conflict else { return }
+        guard !hostedBusy, !isSyncing, var state = hostedState, state.phase == .active, let first = state.outbox.first, first.conflict else {
+            hostedConflictResolutionDeferred = hostedHasConflict
+            return
+        }
         do {
             var next = document
             if keepLocal {
