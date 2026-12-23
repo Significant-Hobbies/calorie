@@ -29,6 +29,7 @@ final class AppModel {
     private var isOpeningJournal = false
     private(set) var isSyncing = false
     private var hostedSyncShowsProgress = false
+    private var hostedRefreshAfterInvalidation = false
     var showsSyncProgress: Bool { isSyncing && (hostedState == nil || hostedSyncShowsProgress) }
     private(set) var forceCalorieOnboarding = false
     private(set) var mcpRenewalNotice: String?
@@ -215,7 +216,9 @@ final class AppModel {
             }
             hasLoadedDocument = true
             if arguments.contains("--quick-log-demo") { isQuickLogPresented = true }
-            if restoringCloud, mirror != nil || hostedState != nil {
+            // Hosted replicas have one foreground polling task. Opening an
+            // existing hosted journal must not start a second sync pass.
+            if restoringCloud, hostedState == nil, mirror != nil {
                 if mayBindCloud {
                     isRestoringCloud = true
                     isLoading = false
@@ -563,7 +566,7 @@ final class AppModel {
         isSyncing = true
         defer {
             isSyncing = false
-            if !mcpCommandInProgress, cloudAccessEnabled, activeLocalMutations == 0, syncRequestedAfterMutation {
+            if !scheduleInvalidatedHostedRefresh(), !mcpCommandInProgress, cloudAccessEnabled, activeLocalMutations == 0, syncRequestedAfterMutation {
                 syncRequestedAfterMutation = false
                 Task { await syncNow() }
             }
@@ -690,8 +693,30 @@ final class AppModel {
     }
 
     func refreshFromCloud() async {
-        guard !isLoading else { return }
+        // Ordinary scene and journal-open refreshes are handled by the hosted
+        // foreground task when a durable hosted replica is present.
+        guard !isLoading, hostedState == nil else { return }
         await syncNow()
+    }
+
+    func cloudAccountDidChange() {
+        invalidateSyncPasses()
+        if hostedState != nil, isSyncing {
+            hostedRefreshAfterInvalidation = true
+            hostedSyncShowsProgress = true
+        } else {
+            Task { await syncNow() }
+        }
+    }
+
+    /// A CloudKit account notification supersedes a pass even if its network
+    /// request is still running. Start one fresh pass when that request settles.
+    private func scheduleInvalidatedHostedRefresh() -> Bool {
+        guard hostedRefreshAfterInvalidation else { return false }
+        hostedRefreshAfterInvalidation = false
+        guard shouldSyncHosted else { return false }
+        Task { await syncNow() }
+        return true
     }
 
     /// MCP authorization must follow the same explicitly bound native iCloud
@@ -1326,7 +1351,7 @@ final class AppModel {
     }
 
     var shouldSyncHosted: Bool {
-        cloudAccessEnabled && hasLoadedDocument && mcpRenewalForegroundActive &&
+        cloudAccessEnabled && hasLoadedDocument && mcpRenewalForegroundActive && !hostedBusy &&
             (hostedState?.phase == .active || (hostedState?.phase == .recovering && hostedState?.epoch != nil))
     }
 
@@ -1457,7 +1482,6 @@ final class AppModel {
         } catch {
             hostedNotice = error.localizedDescription
         }
-        if hostedState?.phase == .active || hostedState?.phase == .recovering { Task { await syncNow() } }
     }
 
     private func validateHostedConnection(fingerprint: String, generation: UUID) throws {
@@ -1832,13 +1856,13 @@ final class AppModel {
     private func synchronizeHosted(showProgress: Bool = true) async {
         guard shouldSyncHosted, !hostedBusy, !isSyncing, !isReplacingStore, let initial = hostedState else { return }
         isSyncing = true
-        hostedSyncShowsProgress = showProgress || initial.phase != .active || !initial.outbox.isEmpty
+        hostedSyncShowsProgress = showProgress || initial.phase != .active || (!initial.outbox.isEmpty && !hostedHasConflict)
         syncRequestedAfterMutation = false
         let generation = storeGeneration
         defer {
             isSyncing = false
             hostedSyncShowsProgress = false
-            if syncRequestedAfterMutation, shouldSyncHosted, generation == storeGeneration {
+            if !scheduleInvalidatedHostedRefresh(), syncRequestedAfterMutation, shouldSyncHosted, generation == storeGeneration {
                 syncRequestedAfterMutation = false
                 if hostedPendingCount > 0, !hostedHasConflict { Task { await syncNow() } }
             }
@@ -1882,7 +1906,7 @@ final class AppModel {
             hostedSyncShowsProgress = true
             guard try await pullHostedChanges(generation: generation, minimumSequence: authority.sequence) else { return false }
         }
-        if hostedPendingCount > 0 { hostedSyncShowsProgress = true }
+        if hostedPendingCount > 0, !hostedHasConflict { hostedSyncShowsProgress = true }
         let hadConflict = hostedHasConflict
         var committed = false
         for _ in 0..<20 {

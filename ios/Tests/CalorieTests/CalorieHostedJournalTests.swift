@@ -290,6 +290,48 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertEqual(native.cloudStatusText, "Up to date")
     }
 
+    func testHostedJournalOpeningAndSceneRefreshUseOnlyForegroundCheck() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (native, client, store) = try await settledHostedFixture(directory: directory)
+        let prior = await client.authorityCalls
+        await native.refreshFromCloud()
+        await native.refreshFromCloud()
+        let afterSceneRefresh = await client.authorityCalls
+        XCTAssertEqual(afterSceneRefresh, prior)
+        await native.checkHostedInForeground()
+        let after = await client.authorityCalls
+        XCTAssertEqual(after, prior + 1)
+        let restored = model(store: store, source: HostedSourceFixture(marker: true), client: client, mirror: HostedMirrorFixture())
+        await restored.load(restoringCloud: true)
+        await restored.refreshFromCloud()
+        await restored.checkHostedInForeground()
+        try await Task.sleep(for: .milliseconds(20))
+        let afterOpening = await client.authorityCalls
+        XCTAssertEqual(afterOpening, after + 1)
+        XCTAssertEqual(restored.cloudStatusText, "Up to date")
+    }
+
+    func testAccountInvalidationDuringHostedCheckImmediatelyRunsFreshPass() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (native, client, _) = try await settledHostedFixture(directory: directory)
+        let prior = await client.authorityCalls
+        await client.beforeNextAuthority {
+            await native.cloudAccountDidChange()
+        }
+        await native.checkHostedInForeground()
+        // No external poll tick is needed to validate the new generation.
+        for _ in 0..<100 {
+            if await client.authorityCalls == prior + 2, !native.isSyncing { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let after = await client.authorityCalls
+        XCTAssertEqual(after, prior + 2)
+        XCTAssertFalse(native.isSyncing)
+        XCTAssertEqual(native.cloudStatusText, "Up to date")
+    }
+
     func testForegroundCheckKeepsSettledStatusAndImportsOneRemotePage() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -777,6 +819,16 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertTrue(model.hostedHasConflict)
         XCTAssertEqual(model.hostedState?.records[key]?.record.version, remoteVersion)
         XCTAssertEqual(model.hostedPendingCount, 2)
+        let beforeConflictCheck = await client.commitCalls.count
+        await client.beforeNextAuthority {
+            await MainActor.run {
+                XCTAssertEqual(model.cloudStatusText, "Conflict needs attention")
+                XCTAssertFalse(model.showsSyncProgress)
+            }
+        }
+        await model.checkHostedInForeground()
+        let afterConflictCheck = await client.commitCalls.count
+        XCTAssertEqual(afterConflictCheck, beforeConflictCheck)
         await model.resolveHostedConflict(keepLocal: true, confirmed: true)
         for _ in 0..<100 where model.hostedPendingCount > 0 || model.isSyncing {
             if !model.isSyncing { await model.syncNow() }

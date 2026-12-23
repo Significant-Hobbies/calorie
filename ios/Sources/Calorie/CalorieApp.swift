@@ -131,8 +131,7 @@ struct CalorieApp: App {
                     guard access.state == .authorized, !isFixture else { return }
                     mcpRenewal.cancelCurrentOperation()
                     mcpExecution.cancelCurrentOperation()
-                    model.invalidateSyncPasses()
-                    Task { await model.refreshFromCloud() }
+                    model.cloudAccountDidChange()
                 }
         }
     }
