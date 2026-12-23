@@ -35,12 +35,14 @@ actor CalorieCloudOwner {
         SHA256.hash(data: Data(owner.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    func prepare(mayBind: Bool, expectedFingerprint: String? = nil) async throws {
+    @discardableResult
+    func prepare(mayBind: Bool, expectedFingerprint: String? = nil) async throws -> String {
         if !FileManager.default.fileExists(atPath: fileURL.path), !mayBind {
             throw AccessError.confirmationRequired
         }
         let owner = try await currentOwner()
-        if let expectedFingerprint, Self.fingerprint(for: owner) != expectedFingerprint {
+        let fingerprint = Self.fingerprint(for: owner)
+        if let expectedFingerprint, fingerprint != expectedFingerprint {
             throw AccessError.differentAccount
         }
         if FileManager.default.fileExists(atPath: fileURL.path) {
@@ -51,6 +53,7 @@ actor CalorieCloudOwner {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(owner.utf8).write(to: fileURL, options: [.atomic, .completeFileProtectionUnlessOpen])
         }
+        return fingerprint
     }
 }
 

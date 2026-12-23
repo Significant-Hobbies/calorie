@@ -48,6 +48,10 @@ private actor HostedTransportFixture: CalorieHostedTransport {
     private var loseFinishAck = false
     private(set) var finishCalls = 0
     private(set) var abortCalls = 0
+    private(set) var authorityCalls = 0
+    private(set) var changesCalls = 0
+    private var delay: Duration?
+    private var nextAuthorityError: HostedJournalError?
     private var onNextAuthority: (@Sendable () async -> Void)?
     private var active = false
     private var frozen = false
@@ -95,7 +99,14 @@ private actor HostedTransportFixture: CalorieHostedTransport {
         return try await authority()
     }
 
+    func simulateNetworkDelay(_ value: Duration?) { delay = value }
+    func failNextAuthority() { nextAuthorityError = .networkUnavailable }
+    func acknowledgeNextCommit() { loseCommitAck = false }
+
     func authority() async throws -> HostedJournalAuthority {
+        authorityCalls += 1
+        if let delay { try await Task.sleep(for: delay) }
+        if let error = nextAuthorityError { nextAuthorityError = nil; throw error }
         guard identity != .notEnrolled else { throw HostedJournalError.enrollmentRequired }
         guard remoteEnrolled else { throw HostedJournalError.server(code: "busy", status: 409) }
         identity = .enrolled
@@ -184,6 +195,8 @@ private actor HostedTransportFixture: CalorieHostedTransport {
             if loseEraseAck { loseEraseAck = false; throw HostedJournalError.networkUnavailable }
             return try CalorieHostedWire.encode(await authority())
         case .changes:
+            changesCalls += 1
+            if let delay { try await Task.sleep(for: delay) }
             let request = try CalorieHostedWire.decode(CalorieHostedWire.Changes.self, from: payload)
             let page = Array(changes.filter { $0.sequence > request.cursor }.prefix(request.limit))
             let cursor = page.last?.sequence ?? request.cursor
@@ -231,6 +244,159 @@ final class CalorieHostedJournalTests: XCTestCase {
         model.setCloudAccess(true)
         model.setMCPRenewalForegroundActive(true)
         return model
+    }
+
+    private func settledHostedFixture(directory: URL) async throws -> (AppModel, HostedTransportFixture, CalorieStore) {
+        let store = CalorieStore(fileURL: directory.appending(path: "journal.json"))
+        var initial = CalorieDocument.sample
+        initial.syncState = .synced
+        try await store.save(initial)
+        let source = HostedSourceFixture()
+        let client = HostedTransportFixture(store: store, source: source)
+        let native = model(store: store, source: source, client: client, mirror: HostedMirrorFixture())
+        await native.load()
+        await native.connectHosted(ticket: String(repeating: "c", count: 64), confirmed: true)
+        await native.connectHosted(ticket: "", confirmed: true)
+        native.setMCPRenewalForegroundActive(false)
+        while native.isSyncing { await Task.yield() }
+        native.setMCPRenewalForegroundActive(true)
+        await native.syncNow()
+        XCTAssertEqual(native.document.syncState, .synced)
+        return (native, client, store)
+    }
+
+    func testSettledHostedSyncCoalescesOverlappingChecksWithoutFetchingEmptyPages() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (native, client, store) = try await settledHostedFixture(directory: directory)
+        let prior = try Data(contentsOf: store.fileURL)
+        let priorAuthority = await client.authorityCalls
+        let priorChanges = await client.changesCalls
+        await client.simulateNetworkDelay(.milliseconds(100))
+        await client.beforeNextAuthority { await native.syncNow() }
+        let started = ContinuousClock.now
+        await native.syncNow()
+        // Give a duplicate task already scheduled by the preceding pass a chance to run.
+        try await Task.sleep(for: .milliseconds(20))
+        while native.isSyncing { await Task.yield() }
+        let elapsed = ContinuousClock.now - started
+        let authorityDelta = await client.authorityCalls - priorAuthority
+        let changesDelta = await client.changesCalls - priorChanges
+        print("Settled hosted check: \(authorityDelta) status, \(changesDelta) feed requests, \(elapsed)")
+        XCTAssertEqual(authorityDelta, 1)
+        XCTAssertEqual(changesDelta, 0)
+        XCTAssertEqual(try Data(contentsOf: store.fileURL), prior)
+        XCTAssertFalse(native.isSyncing)
+        XCTAssertEqual(native.cloudStatusText, "Up to date")
+    }
+
+    func testHostedJournalOpeningAndSceneRefreshUseOnlyForegroundCheck() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (native, client, store) = try await settledHostedFixture(directory: directory)
+        let prior = await client.authorityCalls
+        await native.refreshFromCloud()
+        await native.refreshFromCloud()
+        let afterSceneRefresh = await client.authorityCalls
+        XCTAssertEqual(afterSceneRefresh, prior)
+        await native.checkHostedInForeground()
+        let after = await client.authorityCalls
+        XCTAssertEqual(after, prior + 1)
+        let restored = model(store: store, source: HostedSourceFixture(marker: true), client: client, mirror: HostedMirrorFixture())
+        await restored.load(restoringCloud: true)
+        await restored.refreshFromCloud()
+        await restored.checkHostedInForeground()
+        try await Task.sleep(for: .milliseconds(20))
+        let afterOpening = await client.authorityCalls
+        XCTAssertEqual(afterOpening, after + 1)
+        XCTAssertEqual(restored.cloudStatusText, "Up to date")
+    }
+
+    func testAccountInvalidationDuringHostedCheckImmediatelyRunsFreshPass() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (native, client, _) = try await settledHostedFixture(directory: directory)
+        let prior = await client.authorityCalls
+        await client.beforeNextAuthority {
+            await native.cloudAccountDidChange()
+        }
+        await native.checkHostedInForeground()
+        // No external poll tick is needed to validate the new generation.
+        for _ in 0..<100 {
+            if await client.authorityCalls == prior + 2, !native.isSyncing { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let after = await client.authorityCalls
+        XCTAssertEqual(after, prior + 2)
+        XCTAssertFalse(native.isSyncing)
+        XCTAssertEqual(native.cloudStatusText, "Up to date")
+    }
+
+    func testForegroundCheckKeepsSettledStatusAndImportsOneRemotePage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (native, client, store) = try await settledHostedFixture(directory: directory)
+        let food = try XCTUnwrap(native.document.foods.first)
+        let version = try await client.changeRemoteFoodForTest(id: food.id.uuidString.lowercased())
+        let priorChanges = await client.changesCalls
+        await client.beforeNextAuthority {
+            await MainActor.run {
+                XCTAssertTrue(native.isSyncing)
+                XCTAssertFalse(native.showsSyncProgress)
+                XCTAssertEqual(native.cloudStatusText, "Up to date")
+            }
+        }
+        await native.checkHostedInForeground()
+        XCTAssertEqual(native.document.foods.first(where: { $0.id == food.id })?.name, "Remote title")
+        let persisted = try await store.loadEnvelope()
+        XCTAssertEqual(persisted.hosted?.records["food:\(food.id.uuidString.lowercased())"]?.record.version, version)
+        XCTAssertEqual(persisted.document.syncState, .synced)
+        let changes = await client.changesCalls - priorChanges
+        XCTAssertEqual(changes, 1)
+        XCTAssertFalse(native.showsSyncProgress)
+    }
+
+    func testLocalEditDuringIdleStatusCheckStillCommitsAndImportsReceipt() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (native, client, store) = try await settledHostedFixture(directory: directory)
+        let food = Food(name: "Submitted during status check", servingName: "portion", nutrients: .zero)
+        await client.acknowledgeNextCommit()
+        await client.beforeNextAuthority {
+            let saved = await native.saveFood(food)
+            XCTAssertTrue(saved)
+        }
+        await native.checkHostedInForeground()
+        XCTAssertEqual(native.hostedPendingCount, 0)
+        XCTAssertEqual(native.document.syncState, .synced)
+        let commits = await client.commitCalls
+        XCTAssertEqual(commits.count, 1)
+        let persisted = try await store.loadEnvelope()
+        let record = try XCTUnwrap(persisted.hosted?.records["food:\(food.id.uuidString.lowercased())"])
+        XCTAssertNotNil(record.record.payload)
+        XCTAssertEqual(persisted.hosted?.cursor, record.sequence)
+        XCTAssertFalse(native.showsSyncProgress)
+    }
+
+    func testFailedIdleCheckShowsFailureThenSettlesWithoutEmptyFeed() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (native, client, store) = try await settledHostedFixture(directory: directory)
+        let priorChanges = await client.changesCalls
+        let prior = try await store.loadEnvelope()
+        await client.failNextAuthority()
+        await native.checkHostedInForeground()
+        XCTAssertEqual(native.document.syncState, .failed)
+        XCTAssertEqual(native.cloudStatusText, "Sync needs attention")
+        XCTAssertNotNil(native.hostedNotice)
+        XCTAssertFalse(native.showsSyncProgress)
+        await native.checkHostedInForeground()
+        let recovered = try await store.loadEnvelope()
+        XCTAssertEqual(recovered.hosted, prior.hosted)
+        XCTAssertEqual(recovered.document.syncState, .synced)
+        XCTAssertNil(native.hostedNotice)
+        let changes = await client.changesCalls - priorChanges
+        XCTAssertEqual(changes, 0)
     }
 
     func testRejectedTicketAndApplePreflightDoNotFenceExistingJournal() async throws {
@@ -653,7 +819,24 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertTrue(model.hostedHasConflict)
         XCTAssertEqual(model.hostedState?.records[key]?.record.version, remoteVersion)
         XCTAssertEqual(model.hostedPendingCount, 2)
+        let beforeConflictCheck = await client.commitCalls.count
+        await client.beforeNextAuthority {
+            await MainActor.run {
+                XCTAssertEqual(model.cloudStatusText, "Conflict needs attention")
+                XCTAssertFalse(model.showsSyncProgress)
+            }
+            // A confirmation racing a newly started silent check must not
+            // disappear or mutate the conflicted durable batch.
+            await model.resolveHostedConflict(keepLocal: true, confirmed: true)
+            await MainActor.run { XCTAssertTrue(model.hostedConflictResolutionDeferred) }
+        }
+        await model.checkHostedInForeground()
+        XCTAssertTrue(model.hostedHasConflict)
+        XCTAssertTrue(model.hostedConflictResolutionDeferred)
+        let afterConflictCheck = await client.commitCalls.count
+        XCTAssertEqual(afterConflictCheck, beforeConflictCheck)
         await model.resolveHostedConflict(keepLocal: true, confirmed: true)
+        XCTAssertFalse(model.hostedConflictResolutionDeferred)
         for _ in 0..<100 where model.hostedPendingCount > 0 || model.isSyncing {
             if !model.isSyncing { await model.syncNow() }
             try await Task.sleep(for: .milliseconds(10))

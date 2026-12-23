@@ -45,7 +45,11 @@ struct CalorieHostedJournalControls: View {
                 }
                 if model.hostedHasConflict {
                     Button("Resolve pending conflict") { showConflict = true }
-                        .frame(minHeight: 44)
+                        .frame(minHeight: 44).disabled(model.hostedBusy || model.isSyncing || model.isSaving)
+                    if model.hostedConflictResolutionDeferred {
+                        Text("A sync check was running. Review and confirm your choice again.")
+                            .font(CalorieType.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Button("Export for hosted erasure") {
                     Task {
@@ -143,7 +147,9 @@ struct CalorieHostedJournalControls: View {
         }
         .confirmationDialog("A journal record changed elsewhere", isPresented: $showConflict) {
             Button("Use my version of conflicting records") { Task { await model.resolveHostedConflict(keepLocal: true, confirmed: true) } }
+                .disabled(model.hostedBusy || model.isSyncing || model.isSaving)
             Button("Use hosted journal", role: .destructive) { Task { await model.resolveHostedConflict(keepLocal: false, confirmed: true) } }
+                .disabled(model.hostedBusy || model.isSyncing || model.isSaving)
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Export your journal and pending edits first if you want a backup. Choose whether to replace the conflicting records with your local versions or discard all pending edits and use the hosted journal.")

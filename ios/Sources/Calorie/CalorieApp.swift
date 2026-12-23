@@ -98,8 +98,8 @@ struct CalorieApp: App {
                 .task(id: model.shouldSyncHosted) {
                     guard model.shouldSyncHosted else { return }
                     while !Task.isCancelled, model.shouldSyncHosted {
-                        await model.syncNow()
-                        do { try await Task.sleep(for: .seconds(15)) }
+                        await model.checkHostedInForeground()
+                        do { try await Task.sleep(for: .seconds(model.hostedNotice == nil ? 5 : 15)) }
                         catch { return }
                     }
                 }
@@ -131,8 +131,7 @@ struct CalorieApp: App {
                     guard access.state == .authorized, !isFixture else { return }
                     mcpRenewal.cancelCurrentOperation()
                     mcpExecution.cancelCurrentOperation()
-                    model.invalidateSyncPasses()
-                    Task { await model.refreshFromCloud() }
+                    model.cloudAccountDidChange()
                 }
         }
     }

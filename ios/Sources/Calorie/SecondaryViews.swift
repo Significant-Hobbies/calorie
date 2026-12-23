@@ -603,7 +603,7 @@ struct YouView: View {
                 Label(model.cloudStatusText, systemImage: model.cloudStatusSymbol)
                     .font(CalorieType.subheadline.weight(.semibold))
                 Spacer()
-                if model.isSyncing {
+                if model.showsSyncProgress {
                     ProgressView().accessibilityLabel(model.hostedState == nil ? "Syncing with iCloud" : "Syncing hosted journal")
                 } else if model.hostedState == nil || model.hostedState?.phase == .active || model.hostedState?.phase == .recovering {
                     Button(model.needsCloudConfirmation ? "Set up sync" : "Sync now") {
