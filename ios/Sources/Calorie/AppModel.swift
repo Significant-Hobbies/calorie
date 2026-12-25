@@ -229,9 +229,7 @@ final class AppModel {
                     demo.consentRevision = 2
                     hostedState = demo
                     #if DEBUG
-                    if arguments.contains("--screen-review-demo") {
-                        screenRequest = ScreenRequest(requestId: String(repeating: "9f2c3e", count: 10) + "abcd", expiresAt: Int64(Date().addingTimeInterval(120).timeIntervalSince1970 * 1000))
-                    }
+                    screenRequest = ScreenRequest.demo(arguments)
                     #endif
                 } else if arguments.contains("--fresh-demo") {
                     document = .sample
@@ -2008,11 +2006,13 @@ final class AppModel {
             guard try await pullHostedChanges(generation: generation, minimumSequence: max(authority.sequence, receiptSequence)) else { return false }
         }
         try await settleHostedStatus(generation: generation)
-        if generation == storeGeneration, foreground == mcpRenewalForegroundGeneration, shouldSyncHosted {
-            screenRequest = authority.mcpAllowed && pendingScreen?.valid == true &&
-                pendingScreen?.requestId != answeredScreenID ? pendingScreen : nil
-        }
+        updateScreenRequest(pendingScreen, generation: generation, foreground: foreground)
         return true
+    }
+
+    private func updateScreenRequest(_ pending: ScreenRequest?, generation: UUID, foreground: UUID) {
+        guard generation == storeGeneration, foreground == mcpRenewalForegroundGeneration, shouldSyncHosted else { return }
+        screenRequest = hostedMcpAllowed == true && pending?.valid == true && pending?.requestId != answeredScreenID ? pending : nil
     }
 
     private func settleHostedStatus(generation: UUID, failed: Bool = false) async throws {

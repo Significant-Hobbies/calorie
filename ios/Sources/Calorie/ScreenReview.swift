@@ -12,6 +12,14 @@ struct ScreenRequest: Decodable, Equatable, Sendable {
             expiry.timeIntervalSinceNow > 0 && expiry.timeIntervalSinceNow <= 150
     }
 
+    #if DEBUG
+    static func demo(_ arguments: [String]) -> ScreenRequest? {
+        guard arguments.contains("--screen-review-demo") else { return nil }
+        return ScreenRequest(requestId: String(repeating: "9f2c3e", count: 10) + "abcd",
+                             expiresAt: Int64(Date().addingTimeInterval(120).timeIntervalSince1970 * 1000))
+    }
+    #endif
+
     static func decodeStatus(_ data: Data) throws -> (HostedJournalAuthority, ScreenRequest?) {
         struct Envelope: Decodable { let screenRequest: ScreenRequest? }
         let authority = try JSONDecoder().decode(HostedJournalAuthority.self, from: data)
