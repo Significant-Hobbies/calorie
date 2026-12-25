@@ -31,6 +31,9 @@ struct ProgressViewScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 botanicalHeader("Progress", subtitle: "Patterns without punishment.")
+                NavigationLink { TrainingHistory() } label: {
+                    Label("Training history", systemImage: "dumbbell.fill").frame(minHeight: 44)
+                }
                 Picker("History range", selection: $rangeDays) {
                     Text("7 days").tag(7)
                     Text("30 days").tag(30)
@@ -502,11 +505,11 @@ struct YouView: View {
                     }
                     .pickerStyle(.segmented)
                 }
-                youSection("Daily care") {
+                youSection("Medicine") {
                     Button {
                         isRoutineManagerPresented = true
                     } label: {
-                        Label("manage routines", systemImage: "checklist").accessibilityLabel("Manage routines")
+                        Label("medicine & supplements", systemImage: "pills.fill").accessibilityLabel("Manage routines")
                             .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
                     }
                     Text("Routine names and preferred time only. Calorie does not store dosage instructions.")
@@ -638,7 +641,7 @@ struct YouView: View {
     }
 }
 
-private struct RoutineManagerView: View {
+struct RoutineManagerView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
@@ -650,7 +653,10 @@ private struct RoutineManagerView: View {
             Form {
                 LocalSaveErrorView()
                 Section("Add routine") {
-                    TextField("Routine name", text: $name)
+                    TextField("Medicine or supplement", text: $name).accessibilityLabel("Routine name")
+                    if name.isEmpty && !model.document.routines.contains(where: { $0.name.localizedCaseInsensitiveContains("creatine") }) {
+                        Button("Creatine", systemImage: "plus.circle") { name = "Creatine"; period = .either }
+                    }
                     Picker("Preferred time", selection: $period) {
                         ForEach(RoutinePeriod.allCases, id: \.self) { Text($0.rawValue.lowercased()).accessibilityLabel($0.rawValue).tag($0) }
                     }
@@ -688,10 +694,10 @@ private struct RoutineManagerView: View {
                 } header: {
                     Text("Routines")
                 } footer: {
-                    Text("Names and timing are reminders only; dosage is intentionally not stored.")
+                    Text("Archiving keeps past check-ins. Restore a routine to log it again.")
                 }
             }
-            .botanicalNavigationTitle("Daily care routines")
+            .botanicalNavigationTitle("Medicine & supplements")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

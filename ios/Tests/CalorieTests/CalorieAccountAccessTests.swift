@@ -5,6 +5,22 @@ import XCTest
 
 @MainActor
 final class CalorieAccountAccessTests: XCTestCase {
+    func testTemporaryKeychainFailureWaitsForFreshVerificationAndHonorsRevocation() async {
+        let store = TestCredentialStore()
+        store.saved = .init(user: "owner", authorized: true)
+        let access = CalorieAccountAccess(credentials: store) { _ in .authorized }
+        await access.refresh()
+        store.unavailable = true
+        await access.refresh()
+        XCTAssertEqual(access.state, .waitingForUnlock)
+        store.unavailable = false
+        await access.refresh()
+        XCTAssertEqual(access.state, .authorized)
+        access.revoke()
+        await access.refresh()
+        XCTAssertEqual(access.state, .locked)
+    }
+
     func testFirstLaunchRequiresAppleSignIn() async {
         let store = TestCredentialStore()
         let access = CalorieAccountAccess(credentials: store) { _ in .authorized }
@@ -61,7 +77,11 @@ private final class TestCredentialStore: CalorieCredentialStoring {
     var saved: CalorieCredential?
     var failSave = false
 
-    func read() throws -> CalorieCredential? { saved }
+    var unavailable = false
+    func read() throws -> CalorieCredential? {
+        if unavailable { throw CalorieCredentialError.temporarilyUnavailable }
+        return saved
+    }
 
     func save(_ credential: CalorieCredential) throws {
         if failSave { throw CocoaError(.fileWriteUnknown) }

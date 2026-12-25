@@ -29,6 +29,7 @@ public actor CalorieStore {
         }
         if let hosted = envelope.hosted, !hosted.isValid { throw CocoaError(.fileReadCorruptFile) }
         guard envelope.document.schemaVersion == 1 else { throw CalorieError.unsupportedSchema(envelope.document.schemaVersion) }
+        try validateWorkouts(envelope.document)
         return envelope
     }
 
@@ -58,7 +59,13 @@ public actor CalorieStore {
     public func previewImport(_ data: Data) throws -> CalorieDocument {
         let document = try Self.decoder.decode(CalorieDocument.self, from: data)
         guard document.schemaVersion == 1 else { throw CalorieError.unsupportedSchema(document.schemaVersion) }
+        try validateWorkouts(document)
         return document
+    }
+
+    private func validateWorkouts(_ document: CalorieDocument) throws {
+        guard Set(document.training.map(\.id)).count == document.training.count,
+              document.training.allSatisfy(\.isValid) else { throw CocoaError(.fileReadCorruptFile) }
     }
 
     /// Explicit user-confirmed recovery of a legacy local document can replace an

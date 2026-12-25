@@ -1,0 +1,314 @@
+import CalorieCore
+import SwiftUI
+import Charts
+
+extension Workout {
+    static var starters: [Workout] {
+        [
+            ("Upper body", ["Bench press", "Cable row", "Overhead press", "Lat pulldown"]),
+            ("Lower body", ["Squat", "Romanian deadlift", "Leg press", "Calf raise"]),
+            ("Full body", ["Goblet squat", "Push-up", "Dumbbell row", "Hip thrust"])
+        ].map { name, moves in
+            Workout(name, exercises: moves.map { Exercise($0, sets: (0..<3).map { _ in TrainingSet() }) }, template: true)
+        }
+    }
+}
+
+struct WorkoutView: View {
+    @Environment(AppModel.self) private var model
+    @State private var starters = Workout.starters
+    @State private var creating = false
+    @State private var selecting: Workout?
+    @State private var minimized = false
+    @State private var busy = false
+
+    var body: some View {
+        Group {
+            if let workout = model.document.currentWorkout, !minimized {
+                LiveWorkout(workout: workout) { minimized = true }.id(workout.id)
+            } else {
+                home
+            }
+        }
+        .tint(CaloriePalette.mossStrong)
+        .botanicalBackground()
+        .sheet(isPresented: $creating) {
+            WorkoutBuilder { plan in
+                await model.saveWorkout(plan)
+            }
+        }
+        .sheet(item: $selecting) { plan in
+            NavigationStack {
+                List {
+                    Section("Exercises") {
+                        ForEach(plan.exercises) { move in
+                            LabeledContent(move.name, value: "\(move.sets.count) sets")
+                        }
+                    }
+                    Button("Start workout") {
+                        start(plan.copy())
+                    }
+                    .disabled(busy || model.document.currentWorkout != nil)
+                    if model.document.training.contains(plan), plan.template {
+                        Button("Remove routine", role: .destructive) {
+                            Task { if await model.saveWorkout(nil, replacing: plan) { selecting = nil } }
+                        }
+                    }
+                }
+                .navigationTitle(plan.name)
+                .toolbar { Button("Close") { selecting = nil } }
+            }
+            .presentationDetents([.medium, .large])
+        }
+    }
+
+    private func start(_ workout: Workout) {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            if await model.saveWorkout(workout) {
+                selecting = nil
+                minimized = false
+            }
+        }
+    }
+
+    private var home: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack {
+                    Text("Workout").font(CalorieType.largeTitle.bold())
+                    Spacer()
+                    NavigationLink("History") { TrainingHistory() }.frame(minHeight: 44)
+                }
+                if let current = model.document.currentWorkout {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Text(current.name).font(CalorieType.title2.bold())
+                            Spacer()
+                            Text(current.started, style: .timer).monospacedDigit()
+                        }
+                        Text("\(current.count) sets logged").foregroundStyle(.secondary)
+                        Button("Resume workout") { minimized = false }.trainingAction()
+                    }.botanicalCard()
+                } else {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Image(systemName: "dumbbell.fill").font(.title).foregroundStyle(CaloriePalette.mossStrong)
+                        Text("Train your way").font(CalorieType.title.bold())
+                        Text("Add exercises as you go, or choose a routine below.").foregroundStyle(.secondary)
+                        Button("Start empty workout") { start(Workout("Workout")) }.trainingAction().disabled(busy)
+                    }.botanicalCard()
+                }
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("Routines").font(CalorieType.title2.bold())
+                        Spacer()
+                        Button { creating = true } label: { Label("New", systemImage: "plus") }.frame(minHeight: 44)
+                    }
+                    ForEach(model.document.training.filter(\.template) + starters) { plan in
+                        Button { selecting = plan } label: {
+                            TrainingRow(title: plan.name, subtitle: plan.exercises.map(\.name).joined(separator: " · "))
+                        }.buttonStyle(.plain)
+                        Divider()
+                    }
+                }
+                if let last = model.document.history.first {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Last workout").font(CalorieType.title2.bold())
+                        NavigationLink {
+                            WorkoutDetail(workout: last)
+                        } label: { TrainingRow(title: last.name, subtitle: last.details) }.buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(18).frame(maxWidth: 620).frame(maxWidth: .infinity)
+        }
+    }
+}
+
+private extension Workout {
+    var details: String {
+        let minutes = max(0, Int((ended ?? started).timeIntervalSince(started) / 60))
+        return "\(started.formatted(.dateTime.month().day())) · \(count) sets · \(minutes) min"
+    }
+}
+
+struct TrainingRow: View {
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title).font(CalorieType.headline.weight(.semibold))
+                Text(subtitle).font(CalorieType.subheadline).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer()
+            Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.leading).padding(.vertical, 14).contentShape(Rectangle())
+    }
+}
+
+extension View {
+    func trainingAction() -> some View {
+        buttonStyle(TrainingButton())
+    }
+}
+
+private struct TrainingButton: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(CalorieType.headline.bold()).foregroundStyle(CaloriePalette.onMoss)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(CaloriePalette.mossStrong, in: RoundedRectangle(cornerRadius: 15))
+            .opacity(!enabled ? 0.45 : configuration.isPressed ? 0.75 : 1)
+    }
+}
+
+private struct WorkoutBuilder: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""
+    @State private var moves: [Exercise] = []
+    @State private var adding = false
+    @State private var saving = false
+    @State private var failed = false
+    let save: (Workout) async -> Bool
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Routine name", text: $title)
+                Section("Exercises") {
+                    ForEach($moves) { $move in
+                        Stepper("\(move.name) · \(move.sets.count) sets", onIncrement: {
+                            if move.sets.count < 20 { move.sets.append(TrainingSet()) }
+                        }, onDecrement: {
+                            if move.sets.count > 1 { move.sets.removeLast() }
+                        })
+                    }.onDelete { moves.remove(atOffsets: $0) }.onMove { moves.move(fromOffsets: $0, toOffset: $1) }
+                    Button("Add exercise") { adding = true }.disabled(moves.count >= 40)
+                }
+                if failed { Text("Couldn’t save this routine. Check the set count and try again.") }
+            }
+            .navigationTitle("New routine")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        saving = true
+                        Task {
+                            if await save(Workout(title, exercises: moves, template: true)) { dismiss() }
+                            else { failed = true }
+                            saving = false
+                        }
+                    }.disabled(saving || moves.isEmpty || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.count > 80)
+                }
+            }
+            .sheet(isPresented: $adding) { ExercisePicker { moves.append(Exercise($0)) } }
+        }
+    }
+}
+
+struct ExercisePicker: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    let choose: (String) -> Void
+
+    var body: some View {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let names = Set((Workout.starters + model.document.training).flatMap { $0.exercises.map(\.name) })
+        NavigationStack {
+            List {
+                if !query.isEmpty, query.count <= 80, !names.contains(where: { $0.lowercased() == query.lowercased() }) {
+                    Button("Add “\(query)”") { choose(query); dismiss() }
+                }
+                ForEach(names.sorted().filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }, id: \.self) { name in
+                    Button(name) { choose(name); dismiss() }
+                }
+            }
+            .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search or enter any exercise")
+            .navigationTitle("Add exercise")
+            .toolbar { Button("Cancel") { dismiss() } }
+        }
+    }
+}
+
+struct TrainingHistory: View {
+    @Environment(AppModel.self) private var model
+    @State private var selected = ""
+
+    var body: some View {
+        let sessions = model.document.history
+        let names = Set(sessions.flatMap { $0.exercises.map(\.name) }).sorted()
+        let move = selected.isEmpty ? names.first ?? "" : selected
+        let points = sessions.reversed().compactMap { workout -> Lift? in
+            let sets = workout.exercises.filter { $0.name == move }.flatMap(\.logged).filter { !$0.warmup }
+            guard let best = sets.map(\.kg).max() else { return nil }
+            return Lift(date: workout.started, weight: best, reps: sets.map(\.reps).max() ?? 0)
+        }
+        List {
+            if !names.isEmpty {
+                Section("Personal best") {
+                    Picker("Exercise", selection: $selected) {
+                        ForEach(names, id: \.self) { Text($0).tag($0) }
+                    }.onAppear { if selected.isEmpty { selected = move } }
+                    if let best = points.map(\.weight).max() {
+                        let load = best > 0
+                        Text(load ? "\(best.formatted()) kg" : "\(points.map(\.reps).max() ?? 0) reps").font(.title.bold())
+                        Chart(points, id: \.date) { point in
+                            PointMark(x: .value("Date", point.date), y: .value(load ? "kg" : "Reps", load ? point.weight : Double(point.reps)))
+                        }.frame(height: 125).foregroundStyle(CaloriePalette.mossStrong)
+                        Text("Best working set per workout · warm-ups excluded").font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                Section("Workouts") {
+                    ForEach(sessions) { workout in
+                        NavigationLink { WorkoutDetail(workout: workout) } label: {
+                            VStack(alignment: .leading) {
+                                Text(workout.name).font(.headline)
+                                Text(workout.details).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .overlay { if sessions.isEmpty { ContentUnavailableView("No workouts yet", systemImage: "dumbbell", description: Text("Finish a workout to see your history and personal bests.")) } }
+        .navigationTitle("Training history")
+    }
+
+    private struct Lift { let date: Date; let weight: Double; let reps: Int }
+}
+
+private struct WorkoutDetail: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let workout: Workout
+    @State private var deleting = false
+    @State private var saved = false
+
+    var body: some View {
+        List {
+            Text(workout.details)
+            ForEach(workout.exercises) { exercise in
+                Section(exercise.name) {
+                    ForEach(exercise.logged) { row in
+                        LabeledContent(row.warmup ? "Warm-up" : "Working set", value: row.summary + (row.effort.map { " · RPE \($0)" } ?? ""))
+                    }
+                }
+            }
+            Button(saved ? "Routine saved" : "Save as routine") {
+                Task { saved = await model.saveWorkout(workout.copy(template: true)) }
+            }.disabled(saved)
+            Button("Delete workout", role: .destructive) { deleting = true }
+                .confirmationDialog("Delete this workout?", isPresented: $deleting) {
+                    Button("Delete workout", role: .destructive) {
+                        Task { if await model.saveWorkout(nil, replacing: workout) { dismiss() } }
+                    }
+                }
+        }.navigationTitle(workout.name)
+    }
+}

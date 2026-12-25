@@ -188,6 +188,16 @@ struct CalorieApp: App {
         switch access.state {
         case .checking:
             ProgressView("Opening Calorie…").botanicalBackground()
+        case .waitingForUnlock:
+            ProgressView("Unlock your iPhone to resume Calorie")
+                .botanicalBackground()
+                .task(id: scenePhase) {
+                    guard scenePhase == .active else { return }
+                    while !Task.isCancelled, access.state == .waitingForUnlock {
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        await access.refresh()
+                    }
+                }
         case .locked:
             CalorieSignInView(access: access)
         case .authorized:

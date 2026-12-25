@@ -265,6 +265,68 @@ final class CalorieHostedJournalTests: XCTestCase {
         return (native, client, store)
     }
 
+    func testCreatineIsIndependentOfOtherMedicineAndFood() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, _, store) = try await settledHostedFixture(directory: root)
+        model.setMCPRenewalForegroundActive(false)
+        let original = model.document
+        let other = try XCTUnwrap(original.routines.first)
+        let supplement = MedicationRoutine(name: "Creatine", period: .either)
+        let date = Date.now
+        await model.saveRoutine(supplement)
+        await model.setRoutine(other, on: date, completed: true)
+        await model.setRoutine(supplement, on: date, completed: true)
+        await model.setRoutine(supplement, on: date, completed: true)
+        await model.toggleArchive(supplement)
+        let journal = try await store.load()
+        XCTAssertTrue(journal.isRoutineComplete(other.id, on: date))
+        XCTAssertTrue(journal.isRoutineComplete(supplement.id, on: date))
+        XCTAssertEqual(journal.routineCheckIns.filter { $0.routineID == supplement.id }.count, 1)
+        XCTAssertEqual(journal.foodEntries, original.foodEntries)
+        XCTAssertEqual(journal.totals(on: date), original.totals(on: date))
+    }
+
+    func testTrainingSurvivesRelaunchAndRejectsStaleSets() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, _, store) = try await settledHostedFixture(directory: root)
+        model.setMCPRenewalForegroundActive(false)
+        let original = model.document
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let start = Workout("Legs", exercises: [Exercise("Squat", sets: [TrainingSet(kg: 65), TrainingSet()])], now: now)
+        let started = await model.saveWorkout(start)
+        XCTAssertTrue(started)
+        var edit = start
+        edit.exercises[0].sets[0].completed = now
+        edit.restUntil = now.addingTimeInterval(90)
+        let logged = await model.saveWorkout(edit, replacing: start)
+        XCTAssertTrue(logged)
+        let stale = await model.saveWorkout(nil, replacing: start)
+        XCTAssertFalse(stale)
+        let recovered = try await store.loadEnvelope()
+        XCTAssertEqual(recovered.document.currentWorkout, edit)
+        XCTAssertEqual(recovered.document.foodEntries, original.foodEntries)
+        XCTAssertEqual(recovered.document.weightEntries, original.weightEntries)
+        XCTAssertEqual(recovered.hosted?.outbox.map { $0.mutations.map(\.kind) }, [["workout"], ["workout"]])
+        var done = edit
+        done.finish(at: now.addingTimeInterval(300))
+        let finished = await model.saveWorkout(done, replacing: edit)
+        XCTAssertTrue(finished)
+        XCTAssertNil(model.document.currentWorkout)
+        XCTAssertEqual(model.document.history.first?.exercises.first?.sets.count, 1)
+        XCTAssertNil(done.restUntil)
+        let copy = done.copy()
+        XCTAssertEqual(copy.count, 0)
+        XCTAssertNotEqual(copy.id, done.id)
+        let deleted = await model.saveWorkout(nil, replacing: done)
+        XCTAssertTrue(deleted)
+        let final = try await store.loadEnvelope()
+        XCTAssertTrue(final.document.training.isEmpty)
+        XCTAssertEqual(final.hosted?.outbox.count, 4)
+        XCTAssertNil(final.hosted?.outbox.last?.mutations.first?.payload)
+    }
+
     func testSettledHostedSyncCoalescesOverlappingChecksWithoutFetchingEmptyPages() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

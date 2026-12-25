@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { HostedReplicaSync } from 'significant-hobbies-hub/hosted-journal';
-import { describeJournalSchema, type RecordKind } from '../icloud-records';
+import { describeJournalSchema } from '../icloud-records';
 import {
+  type NativeKind as RecordKind,
   changesInput,
   type ChangesInput,
   HostedJournalError,
@@ -60,7 +61,11 @@ function checkNative(owner: Owner, grant: NativeGrant, state: Owner['state']) {
 }
 
 function rejectSingletonDelete(record: { kind: HostedRecord['kind']; payload: string | null }) {
-  if (record.payload === null && !describeJournalSchema(record.kind).deletable)
+  if (
+    record.payload === null &&
+    record.kind !== 'workout' &&
+    !describeJournalSchema(record.kind).deletable
+  )
     throw new HostedJournalError(
       'invalid_input',
       'Update singleton settings instead of deleting them.'

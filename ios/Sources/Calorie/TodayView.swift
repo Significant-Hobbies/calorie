@@ -10,12 +10,25 @@ struct TodayView: View {
     @State private var isDailyContextPresented = false
 
     var body: some View {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--medicine-demo") {
+            ScrollViewReader { proxy in
+                journal.task { proxy.scrollTo("medicine", anchor: .top) }
+            }
+        } else { journal }
+        #else
+        journal
+        #endif
+    }
+
+    private var journal: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 header
                 dateRail
                 dailyLedger
                 mealJournal
+                MedicineSection().id("medicine")
                 dailyCare
                 guidance
                 note
@@ -221,19 +234,7 @@ struct TodayView: View {
     private var dailyCare: some View {
         VStack(alignment: .leading, spacing: 12) {
             SMSectionHeader("Daily care", size: 22).accessibilityLabel("Daily care")
-            Group {
-                if dynamicTypeSize.isAccessibilitySize {
-                    VStack(spacing: 10) {
-                        waterCard
-                        routineCard
-                    }
-                } else {
-                    HStack(spacing: 10) {
-                        waterCard
-                        routineCard
-                    }
-                }
-            }
+            waterCard
             Button {
                 isDailyContextPresented = true
             } label: {
@@ -245,11 +246,14 @@ struct TodayView: View {
     }
 
     private var waterCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        HStack(spacing: 12) {
             Image(systemName: "drop.fill").foregroundStyle(.blue)
-            Text("water").accessibilityLabel("Water").font(CalorieType.headline)
-            Text("\(model.document.waterTotal(on: model.selectedDate)) ml")
-                .font(CalorieType.title3.monospacedDigit().weight(.bold))
+            VStack(alignment: .leading, spacing: 3) {
+                Text("water").accessibilityLabel("Water").font(CalorieType.headline)
+                Text("\(model.document.waterTotal(on: model.selectedDate)) ml")
+                    .font(CalorieType.subheadline.monospacedDigit())
+            }
+            Spacer()
             Button("+ 250 ml") { Task { await model.addWater(250) } }
                 .textCase(.lowercase).accessibilityLabel("+ 250 ml")
                 .font(CalorieType.subheadline.weight(.bold)).frame(minHeight: 44)
@@ -257,24 +261,6 @@ struct TodayView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .botanicalCard(padding: 15, color: CaloriePalette.sky)
-    }
-
-    @ViewBuilder
-    private var routineCard: some View {
-        if let routine = model.document.routines.first(where: { !$0.isArchived }) {
-            VStack(alignment: .leading, spacing: 10) {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.purple)
-                Text(routine.name).font(CalorieType.headline)
-                Text(routine.period.rawValue).font(CalorieType.subheadline).foregroundStyle(.secondary)
-                Button(model.document.isRoutineComplete(routine.id, on: model.selectedDate) ? "Completed" : "Mark done") {
-                    Task { await model.toggleRoutine(routine) }
-                }
-                .textCase(.lowercase)
-                .font(CalorieType.subheadline.weight(.bold)).frame(minHeight: 44)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .botanicalCard(padding: 15, color: CaloriePalette.plum)
-        }
     }
 
     private var guidance: some View {
@@ -536,5 +522,69 @@ private struct DailyContextEditorView: View {
                 }
             }
         }
+    }
+}
+
+private struct MedicineSection: View {
+    @Environment(AppModel.self) private var model
+    @State private var managing = false
+    @State private var saving = Set<UUID>()
+
+    var body: some View {
+        let date = model.selectedDate
+        let routines = model.document.routines.filter { !$0.isArchived || model.document.isRoutineComplete($0.id, on: date) }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                SMSectionHeader("Medicine", size: 22).accessibilityLabel("Medicine")
+                Spacer()
+                Button("Manage") { managing = true }
+                    .font(CalorieType.subheadline.bold()).frame(minHeight: 44)
+                    .accessibilityLabel("Manage medicine and supplements")
+            }
+            if routines.isEmpty {
+                Button { managing = true } label: {
+                    Label("Add medicine or supplements", systemImage: "plus.circle")
+                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(routines) { routine in
+                        if routine.id != routines.first?.id { Divider() }
+                        row(routine, date: date)
+                    }
+                }.padding(.horizontal, 15).background(CaloriePalette.surface, in: RoundedRectangle(cornerRadius: 16))
+            }
+        }.sheet(isPresented: $managing) { RoutineManagerView() }
+    }
+
+    private func row(_ routine: MedicationRoutine, date: Date) -> some View {
+        let taken = model.document.isRoutineComplete(routine.id, on: date)
+        let supplement = routine.name.localizedCaseInsensitiveContains("creatine")
+        return Button {
+            guard saving.insert(routine.id).inserted else { return }
+            Task {
+                defer { saving.remove(routine.id) }
+                await model.setRoutine(routine, on: date, completed: !taken)
+            }
+        } label: {
+            HStack(spacing: 13) {
+                Image(systemName: supplement ? "leaf.fill" : "pills.fill")
+                    .font(.title3).frame(width: 42, height: 42)
+                    .background(CaloriePalette.plum, in: Circle())
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(routine.name).font(CalorieType.headline.weight(.semibold))
+                    Text((supplement ? "Supplement · " : "") + (routine.period == .either ? "Any time" : routine.period.rawValue))
+                        .font(CalorieType.subheadline).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: taken ? "checkmark.circle.fill" : "circle")
+                    .font(.title).foregroundStyle(taken ? CaloriePalette.mossStrong : Color.secondary)
+            }
+            .padding(.vertical, 13).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(saving.contains(routine.id) || model.mcpCommandInProgress || routine.isArchived || Calendar.current.startOfDay(for: date) > .now)
+        .accessibilityLabel(routine.name + ", " + routine.period.rawValue)
+        .accessibilityValue(taken ? "Taken" : "Not logged")
     }
 }

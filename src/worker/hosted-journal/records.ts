@@ -6,6 +6,8 @@ import { type HostedStore, newRecord, type Owner } from './store';
 export type Context = { store: HostedStore; owner: Owner };
 
 export function asJournal(record: HostedRecord): JournalRecord {
+  if (record.kind === 'workout')
+    throw new HostedJournalError('invalid_record', 'Native-only record.');
   return {
     kind: record.kind,
     id: record.id,

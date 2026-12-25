@@ -3,7 +3,7 @@ import {
   type JournalCipher,
   type MutationPlan as SharedMutationPlan,
 } from 'significant-hobbies-hub/hosted-journal';
-import type { RecordKind } from '../icloud-records';
+import type { NativeKind as RecordKind } from './contract';
 import { calorieRecordPolicy } from './contract';
 
 export { authorityResult, newRecord, type Owner } from 'significant-hobbies-hub/hosted-journal';

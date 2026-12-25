@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { journalName, recordKind, type RecordKind } from '../icloud-records';
+import { journalName, recordKind as journalKind } from '../icloud-records';
 
 import {
   type HostedPrincipal,
@@ -15,6 +15,9 @@ import { describeJournalSchema } from '../icloud-records';
 
 export { HostedJournalError, byteLength };
 export type { HostedPrincipal };
+const recordKind = journalKind.or(z.literal('workout'));
+export type NativeKind = z.infer<typeof recordKind>;
+type RecordKind = NativeKind;
 const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu);
 const integer = z.number().int().safe();
 const timestamp = z.iso.datetime({ offset: true });
@@ -81,6 +84,59 @@ export const nativeSchemas = {
     routineID: uuid,
     date: timestamp,
   }),
+  workout: z
+    .strictObject({
+      recordType: z.literal('workout'),
+      id: uuid,
+      name: z
+        .string()
+        .min(1)
+        .max(80)
+        .refine((value) => value.trim().length > 0),
+      started: timestamp,
+      ended: timestamp.optional(),
+      restUntil: timestamp.optional(),
+      template: z.boolean(),
+      exercises: z
+        .array(
+          z.strictObject({
+            id: uuid,
+            name: z
+              .string()
+              .min(1)
+              .max(80)
+              .refine((value) => value.trim().length > 0),
+            paired: z.boolean(),
+            sets: z
+              .array(
+                z.strictObject({
+                  id: uuid,
+                  kg: z.number().min(0).max(5000),
+                  reps: integer.min(1).max(9999),
+                  warmup: z.boolean(),
+                  effort: integer.min(1).max(10).optional(),
+                  completed: timestamp.optional(),
+                })
+              )
+              .min(1)
+              .max(200),
+          })
+        )
+        .max(40),
+    })
+    .refine((workout) => {
+      const sets = workout.exercises.flatMap((exercise) => exercise.sets);
+      return (
+        sets.length <= 200 &&
+        new Set(sets.map((set) => set.id.toLowerCase())).size === sets.length &&
+        new Set(workout.exercises.map((exercise) => exercise.id.toLowerCase())).size ===
+          workout.exercises.length &&
+        (!workout.ended ||
+          (!workout.template &&
+            Date.parse(workout.ended) >= Date.parse(workout.started) &&
+            sets.some((set) => set.completed)))
+      );
+    }),
   goalCycle: z.looseObject({
     id: uuid,
     recordType: z.literal('goalCycle'),
@@ -179,7 +235,10 @@ export type HostedToolRequest = {
 };
 
 function validateNativeRecord(record: NativeRecord) {
-  const id = journalName(record.kind, record.id).id;
+  const id =
+    record.kind === 'workout'
+      ? uuid.parse(record.id).toLowerCase()
+      : journalName(record.kind, record.id).id;
   if (record.id !== id)
     throw new HostedJournalError('invalid_record', 'Use the canonical native record ID.');
   if (record.payload === null) return;
@@ -202,5 +261,5 @@ export const calorieRecordPolicy: JournalRecordPolicy<RecordKind> = {
     kind,
     id: journalName(kind).id,
   })),
-  canDelete: (kind) => describeJournalSchema(kind).deletable,
+  canDelete: (kind) => kind === 'workout' || describeJournalSchema(kind).deletable,
 };

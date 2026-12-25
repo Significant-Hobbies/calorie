@@ -1046,6 +1046,62 @@ describe('isolated hosted journal SQL authority', () => {
     );
   }, 120_000);
 
+  it('replays native workouts once and keeps them outside journal MCP grants', async () => {
+    const id = crypto.randomUUID();
+    const workout = {
+      id,
+      recordType: 'workout',
+      started: stamp,
+      name: 'Legs',
+      template: false,
+      exercises: [
+        {
+          id: crypto.randomUUID(),
+          name: 'Squat',
+          paired: false,
+          sets: [{ id: crypto.randomUUID(), kg: 55, reps: 8, warmup: false, completed: stamp }],
+        },
+      ],
+    };
+    const commit = {
+      epoch: active.epoch,
+      nativeRevision: active.nativeRevision,
+      requestId: crypto.randomUUID(),
+      mutations: [
+        { kind: 'workout' as const, id, payload: JSON.stringify(workout), expectedVersion: null },
+      ],
+    };
+    const result = unwrap(await rpc.nativeCommit(principal, commit));
+    expect(unwrap(await rpc.nativeCommit(principal, commit))).toEqual(result);
+    expect(result.records[0].payload).toBe(commit.mutations[0].payload);
+    expect(await tool('get_journal_record', { kind: 'workout', id })).toMatchObject({ ok: false });
+    const invalid = { ...workout, exercises: [...workout.exercises, ...workout.exercises] };
+    expect(
+      await rpc.nativeCommit(principal, {
+        ...commit,
+        requestId: crypto.randomUUID(),
+        mutations: [
+          {
+            ...commit.mutations[0],
+            expectedVersion: result.records[0].version,
+            payload: JSON.stringify(invalid),
+          },
+        ],
+      })
+    ).toMatchObject({ ok: false });
+    expect(
+      unwrap(
+        await rpc.nativeCommit(principal, {
+          ...commit,
+          requestId: crypto.randomUUID(),
+          mutations: [
+            { ...commit.mutations[0], expectedVersion: result.records[0].version, payload: null },
+          ],
+        })
+      ).records[0].payload
+    ).toBeNull();
+  });
+
   it('keeps native CAS batches atomic, preserves exact payload and handles concurrent writers', async () => {
     const current = publicRecord(await tool('get_journal_record', { kind: 'food', id: foodId }));
     const payload = JSON.stringify({
