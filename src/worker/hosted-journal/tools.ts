@@ -1,3 +1,4 @@
+import { dailyMetrics, listEvents } from './timeline';
 import * as health from './health';
 import { healthInputs } from './health-input';
 import type { z } from 'zod';
@@ -217,6 +218,8 @@ function keyOf(input: z.infer<typeof recordKey>) {
   return `${input.kind}:${journalName(input.kind, input.id).id}`;
 }
 const tools = {
+  get_daily_metrics: readTool(historyInput, dailyMetrics),
+  list_events: readTool(historyInput, listEvents),
   list_workouts: readTool(healthInputs.list_workouts, health.workouts),
   get_workout: readTool(healthInputs.get_workout, health.getWorkout),
   save_workout: writeTool(healthInputs.save_workout, (i) => i.requestId, health.saveWorkout),

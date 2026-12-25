@@ -21,15 +21,16 @@ function conflict(): never {
 }
 
 export async function authorizeHealth(c: Context, name: string) {
-  if (!Object.hasOwn(inputs, name)) return;
+  const timeline = name === 'get_daily_metrics' || name === 'list_events';
+  if (!timeline && !Object.hasOwn(inputs, name)) return;
   const record = await c.store.read(c.owner, 'healthAccess', accessId);
   const access = record?.payload && healthAccess.parse(JSON.parse(record.payload));
-  const domain = name.includes('workout') ? 'workouts' : 'reports';
+  const domain = timeline || name.includes('workout') ? 'workouts' : 'reports';
   if (!access || access.consentRevision !== c.owner.consent_revision || !access[domain])
     throw new HostedJournalError('consent_changed', 'Enable sharing in Health.');
 }
 
-async function* scan(c: Context, kind: Kind) {
+export async function* scan(c: Context, kind: Kind) {
   let after = { kind: '', id: '' };
   for (;;) {
     const records = await c.store.scanPage(c.owner, after, [kind]);

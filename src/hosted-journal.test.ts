@@ -1192,6 +1192,16 @@ describe('isolated hosted journal SQL authority', () => {
       workout.id,
     ]);
     expect(changes.changes[3].record.payload).toBeNull();
+    const dates = { start: '2026-10-31', end: '2026-11-01', timezone: 'UTC' };
+    expect(unwrap(await call('get_daily_metrics', dates))).toMatchObject({
+      items: [
+        { coverage: 'unknown', nutrition: null },
+        { events: expect.arrayContaining([expect.objectContaining({ kind: 'workout', sets: 1 })]) },
+      ],
+    });
+    expect(unwrap(await call('list_events', dates))).toMatchObject({
+      items: expect.arrayContaining([expect.objectContaining({ name: 'Pull' })]),
+    });
     await grant(false, granted.records[0].version);
     expect(await call('list_markers', {})).toMatchObject({ ok: false });
     expect(await call('confirm_report_import', confirmed)).toMatchObject({ ok: false });
