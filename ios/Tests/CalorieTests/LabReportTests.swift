@@ -4,6 +4,26 @@ import UIKit
 
 @MainActor
 final class LabReportTests: XCTestCase {
+    func testDetailedTablesPreferOriginalAndPreserveMultipleDrawTimes() throws {
+        let pages = [
+            "Tata 1mg\nDoctor Summary\nFerritin 57.2 ng/mL 20 - 250",
+            "Collection Date : 10/Jun/2024 7:45AM\nTest Name Result Unit Bio. Ref. Interval Method\nFerritin 57.2 ng/mL 20-250 CLIA\nGlycosylated Hemoglobin (HbA1c) 5.4 % 4-5.6 HPLC",
+            "Collection Date : 10/Jun/2024 8:15AM\nTest Name Result Unit Bio. Ref. Interval Method\nLipoprotein(a) < 12.0 mg/dL <30 Latex"
+        ]
+        var report = LabReport(pages: pages, rows: LabImport.candidates(pages))
+        LabImport.applyLabMetadata(to: &report)
+        XCTAssertEqual(report.rows.map(\.marker), ["Ferritin", "HbA1c", "Lp(a)"])
+        XCTAssertEqual(report.rows.first?.page, 2)
+        XCTAssertEqual(report.rows.first?.range, "20-250")
+        XCTAssertEqual(report.rows.first?.method, "CLIA")
+        XCTAssertEqual(report.rows.last?.result, "< 12.0")
+        XCTAssertNil(report.rows.last?.exact)
+        XCTAssertFalse(report.timed)
+        XCTAssertEqual(Set(report.rows.compactMap(\.sourceCollection)).count, 2)
+        XCTAssertEqual(report.zone, "Asia/Kolkata")
+        XCTAssertEqual(report.collected.ISO8601Format(), "2024-06-09T18:30:00Z")
+    }
+
     func testBoundsAliasAndDistinctTests() throws {
         let rows = LabImport.candidates([
             "Ferritin 57.2 ng/mL 20-250\nHbA1c 5.4 %\nLp(a) <12 mg/dL\nFree T4 1.1 ng/dL",

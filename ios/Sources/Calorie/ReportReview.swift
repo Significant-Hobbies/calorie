@@ -103,6 +103,9 @@ struct ReportReview: View {
                 DatePicker("Collected", selection: $report.collected, displayedComponents: report.timed ? [.date, .hourAndMinute] : .date)
                     .environment(\.timeZone, TimeZone(identifier: report.zone) ?? .current)
                 Toggle("Include collection time", isOn: $report.timed)
+                if Set(report.rows.compactMap(\.sourceCollection)).count > 1 {
+                    Text("Multiple collection times. Each result keeps its source time.").font(.footnote)
+                }
                 Picker("Time zone", selection: $report.zone) {
                     ForEach(TimeZone.knownTimeZoneIdentifiers, id: \.self) { Text($0).tag($0) }
                 }
@@ -195,6 +198,9 @@ private struct ReadingEditor: View {
     let pages: Int
     var body: some View {
         Group {
+            if let time = row.sourceCollection {
+                LabeledContent("Collected on source", value: time.formatted(date: .abbreviated, time: .shortened))
+            }
             TextField("Original test name", text: $row.label)
             TextField("Result including < or >", text: $row.result)
             TextField("Unit", text: $row.unit)

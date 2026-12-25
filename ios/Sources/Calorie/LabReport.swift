@@ -12,6 +12,8 @@ struct LabReading: Identifiable, Codable, Equatable, Sendable {
     var specimen = ""
     var method = ""
     var flag = ""
+    var sourceCollection: Date?
+    var sourceReported: Date?
     var page = 1
     var verified = false
 
@@ -19,7 +21,7 @@ struct LabReading: Identifiable, Codable, Equatable, Sendable {
         let key = label.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
         switch key {
         case "serum ferritin", "ferritin serum", "ferritin": return "Ferritin"
-        case "hba1c", "hb a1c", "glycated hemoglobin", "glycosylated haemoglobin": return "HbA1c"
+        case "hba1c", "hb a1c", "glycated hemoglobin", "glycosylated haemoglobin", "glycosylated hemoglobin hba1c", "glycosylated haemoglobin hba1c": return "HbA1c"
         case "lp a", "lipoprotein a": return "Lp(a)"
         case "t4 free", "free t4", "ft4": return "Free T4"
         case "t3 free", "free t3", "ft3": return "Free T3"
@@ -95,10 +97,10 @@ struct LabReport: Identifiable, Codable, Equatable, Sendable {
             let escape = first.map { "=+-@".contains($0) } == true && Double(value) == nil
             return "\"" + (escape ? "'" : "") + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
-        var lines = ["Report,Version,Lab,Collection,Zone,Marker,Value,Unit,Range,Specimen,Method,Flag,Page"]
+        var lines = ["Report,Version,Lab,Collection,Zone,Marker,Value,Unit,Range,Specimen,Method,Flag,Page,SourceCollectionUTC,SourceReportedUTC"]
         for row in rows {
             let fields = [id.uuidString, String(version), lab, dateLabel, zone, row.label, row.result,
-                          row.unit, row.range, row.specimen, row.method, row.flag, String(row.page)]
+                          row.unit, row.range, row.specimen, row.method, row.flag, String(row.page), row.sourceCollection?.ISO8601Format() ?? "", row.sourceReported?.ISO8601Format() ?? ""]
             lines.append(fields.map(quote).joined(separator: ","))
         }
         return lines.joined(separator: "\r\n")
@@ -135,13 +137,33 @@ enum LabImport {
 
     static func candidates(_ pages: [String]) -> [LabReading] {
         let pattern = #/^(.+?)\s+([<>≤≥]=?\s*[-+]?\d+(?:\.\d+)?|[-+]?\d+(?:\.\d+)?)\s+([a-zA-Z%μµ/0-9^.]+)(?:\s+(.+))?$/#
+        let detailed = pages.contains { $0.contains("Test Name Result Unit Bio.") }
         var result: [LabReading] = []
         for (index, text) in pages.enumerated() {
+            // Detail tables carry the lab's interval and method. Summary pages
+            // and unmatched lines remain available in full in source review.
+            var inside = !detailed
             for line in text.split(whereSeparator: \.isNewline) {
+                if line.contains("Test Name Result Unit Bio.") { inside = true; continue }
+                guard inside else { continue }
                 let clean = line.trimmingCharacters(in: .whitespaces)
-                guard let match = clean.wholeMatch(of: pattern) else { continue }
-                let row = LabReading(label: String(match.1), result: String(match.2), unit: String(match.3),
+                guard clean.count <= 500, let match = clean.wholeMatch(of: pattern) else { continue }
+                if detailed {
+                    let unit = match.3
+                    guard match.1.first?.isUppercase == true || match.1.hasPrefix("pH"),
+                          !match.1.contains(">"), !match.1.contains("<"), !match.1.hasSuffix(":"),
+                          !match.1.lowercased().contains("risk:"),
+                          unit.contains("/") || ["%", "pg", "f", "fl", "ratio"].contains(unit.lowercased()) else { continue }
+                }
+                var row = LabReading(label: String(match.1), result: String(match.2), unit: String(match.3),
                                      range: match.4.map(String.init) ?? "", page: index + 1)
+                if detailed {
+                    let interval = #/^([<>≤≥]?\s*[-+]?\d+(?:\.\d+)?(?:\s*[-–]\s*[-+]?\d+(?:\.\d+)?)?)\s+(.+)$/#
+                    if let range = row.range.wholeMatch(of: interval) {
+                        row.range = String(range.1)
+                        row.method = String(range.2)
+                    }
+                }
                 if !result.contains(where: { $0.comparableKey == row.comparableKey && $0.result == row.result && $0.range == row.range }) {
                     result.append(row)
                 }
@@ -180,7 +202,41 @@ enum LabImport {
             draft.pages = [try recognize(VNImageRequestHandler(data: data))]
         }
         draft.rows = candidates(draft.pages)
+        applyLabMetadata(to: &draft)
         return draft
+    }
+
+    static func applyLabMetadata(to draft: inout LabReport) {
+        if draft.pages.contains(where: { $0.localizedCaseInsensitiveContains("Tata 1mg") }) {
+            draft.lab = "Tata 1mg"
+            let collection = #/Collection Date\s*:\s*(\d{1,2}\/[A-Za-z]{3}\/\d{4}\s+\d{1,2}:\d{2}\s*[AP]M)/#
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(identifier: "Asia/Kolkata")
+            formatter.dateFormat = "d/MMM/yyyy h:mma"
+            let reported = #/Report Date\s*:\s*(\d{1,2}\/[A-Za-z]{3}\/\d{4}\s+\d{1,2}:\d{2}\s*[AP]M)/#
+            let collectedByPage = draft.pages.map { text in
+                text.firstMatch(of: collection).flatMap { formatter.date(from: String($0.1)) }
+            }
+            let reportedByPage = draft.pages.map { text in
+                text.firstMatch(of: reported).flatMap { formatter.date(from: String($0.1)) }
+            }
+            for index in draft.rows.indices {
+                let page = draft.rows[index].page - 1
+                guard collectedByPage.indices.contains(page) else { continue }
+                draft.rows[index].sourceCollection = collectedByPage[page]
+                draft.rows[index].sourceReported = reportedByPage[page]
+            }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = formatter.timeZone
+            let dates = Set(collectedByPage.compactMap { $0 })
+            let days = Set(dates.map { calendar.startOfDay(for: $0) })
+            if days.count == 1, let day = days.first {
+                draft.zone = "Asia/Kolkata"
+                draft.timed = dates.count == 1
+                draft.collected = draft.timed ? (dates.first ?? day) : day
+            }
+        }
     }
 
     private static func recognize(_ handler: VNImageRequestHandler) throws -> String {
