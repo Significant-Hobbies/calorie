@@ -130,6 +130,7 @@ private actor HostedTransportFixture: CalorieHostedTransport {
         switch operation {
         case .semantic:
             guard confirmed else { throw HostedJournalError.confirmationRequired }
+            if let delay { try await Task.sleep(for: delay) }
             screenAnswers.append(payload)
             return Data("{}".utf8)
         case .stage:
@@ -521,7 +522,14 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertTrue(before.isEmpty)
         XCTAssertThrowsError(try pending.answer(Data(count: 240_001)))
         let jpeg = Data([255, 216, 255, 217])
-        try await native.answerScreen(pending, jpeg: jpeg)
+        await client.simulateNetworkDelay(.milliseconds(80))
+        let sending = Task { try await native.answerScreen(pending, jpeg: jpeg) }
+        for _ in 0..<100 where !native.answeringScreen { await Task.yield() }
+        XCTAssertTrue(native.answeringScreen)
+        do { try await native.answerScreen(pending, jpeg: jpeg); XCTFail("Duplicate send") } catch {}
+        try await sending.value
+        XCTAssertFalse(native.answeringScreen)
+        await client.simulateNetworkDelay(nil)
         await native.checkHostedInForeground()
         XCTAssertNil(native.screenRequest)
         do { try await native.answerScreen(pending, jpeg: jpeg); XCTFail("Replay") } catch {}

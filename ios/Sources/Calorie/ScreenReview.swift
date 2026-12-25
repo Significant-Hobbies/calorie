@@ -98,7 +98,7 @@ struct ScreenReviewHost: UIViewRepresentable {
             }, review: { [weak panel] in panel?.reviewing = $0 }, dock: { [weak panel] in panel?.bottom = $0 }, close: { [weak panel] in panel?.isHidden = true })
             let controller = UIHostingController(rootView: content)
             controller.view.backgroundColor = .clear
-            panel.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
+            panel.overrideUserInterfaceStyle = (model.preferredColorScheme ?? scheme) == .dark ? .dark : .light
             panel.windowLevel = .normal + 1
             panel.rootViewController = controller
             panel.isHidden = false
@@ -107,7 +107,9 @@ struct ScreenReviewHost: UIViewRepresentable {
         return anchor
     }
 
-    func updateUIView(_ view: Anchor, context: Context) {}
+    func updateUIView(_ view: Anchor, context: Context) {
+        view.panel?.overrideUserInterfaceStyle = (model.preferredColorScheme ?? scheme) == .dark ? .dark : .light
+    }
     static func dismantleUIView(_ view: Anchor, coordinator: ()) {
         view.panel?.isHidden = true
         view.panel = nil
@@ -128,7 +130,9 @@ private struct ScreenReview: View {
     @State private var failed = false
 
     private func respond(_ data: Data?) {
+        guard !busy, !model.answeringScreen else { return }
         busy = true
+        if data == nil { close() }
         Task {
             do { try await model.answerScreen(request, jpeg: data); close() }
             catch {
@@ -152,7 +156,7 @@ private struct ScreenReview: View {
                 Image(uiImage: image).resizable().scaledToFit()
                     .clipShape(RoundedRectangle(cornerRadius: 14)).frame(maxHeight: .infinity)
                 if failed { Text("Couldn’t confirm delivery. Check the request in chat.").font(.footnote) }
-                Button("Share once") { respond(preview) }
+                Button(busy ? "Sharing…" : "Share once") { respond(preview) }
                     .buttonStyle(.borderedProminent).tint(CaloriePalette.moss)
                     .foregroundStyle(CaloriePalette.onMoss).controlSize(.large)
                 HStack(spacing: 36) {
@@ -201,7 +205,7 @@ private struct ScreenReview: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { if preview != nil { CaloriePalette.paper.ignoresSafeArea() } }
         .foregroundStyle(CaloriePalette.leaf).tint(CaloriePalette.mossStrong)
-        .disabled(busy)
+        .disabled(busy || model.answeringScreen)
         .ignoresSafeArea(.keyboard)
         .task {
             try? await Task.sleep(for: .seconds(max(0, request.expiry.timeIntervalSinceNow)))

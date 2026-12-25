@@ -42,6 +42,7 @@ final class AppModel {
     private(set) var mcpExecutionNotice: String?
     private(set) var hostedState: HostedJournalState?
     private(set) var screenRequest: ScreenRequest?
+    private(set) var answeringScreen = false
     private var answeredScreenID: String?
 
     func dismissScreen(_ request: ScreenRequest) {
@@ -51,8 +52,10 @@ final class AppModel {
     }
 
     func answerScreen(_ request: ScreenRequest, jpeg: Data?) async throws {
-        guard screenRequest == request, request.valid, shouldSyncHosted, let state = hostedState,
+        guard !answeringScreen, screenRequest == request, request.valid, shouldSyncHosted, let state = hostedState,
               state.phase == .active, state.mcpAllowed == true else { throw HostedJournalError.invalidResponse }
+        answeringScreen = true
+        defer { answeringScreen = false }
         let generation = storeGeneration
         let foreground = mcpRenewalForegroundGeneration
         try await checkHostedOwner(state, generation: generation)
