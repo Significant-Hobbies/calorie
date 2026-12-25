@@ -4,6 +4,30 @@ import XCTest
 final class CalorieUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
 
+    func testScreenReviewRequiresExplicitShare() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--hosted-journal-demo", "--screen-review-demo", "-calorie-illustrated-onboarding-seen-v1", "YES"]
+        app.launch()
+        XCTAssertTrue(app.buttons["Preview"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Share once"].exists)
+        for step in ["Request", "Preview"] {
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.name = step
+            shot.lifetime = .keepAlways
+            add(shot)
+            app.buttons[step == "Request" ? "Preview" : "Retake"].tap()
+            XCTAssertTrue(app.buttons[step == "Request" ? "Share once" : "Preview"].waitForExistence(timeout: 5))
+        }
+        XCTAssertFalse(app.buttons["Share once"].exists)
+        app.buttons["Move screen request"].tap()
+        app.buttons["Preview"].tap()
+        app.buttons["Share once"].tap()
+        // The isolated demo has no hosted transport.
+        XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 4))
+        app.buttons["Close"].tap()
+        XCTAssertTrue(app.buttons["Share once"].waitForNonExistence(timeout: 4))
+    }
+
     func testWorkoutSetSurvivesSwitchingBackToFood() {
         let app = XCUIApplication()
         app.launchArguments = ["--fresh-demo", "--live-demo", "-calorie-illustrated-onboarding-seen-v1", "YES"]

@@ -33,6 +33,13 @@ struct CalorieApp: App {
         WindowGroup {
             content
                 .smTheme(CaloriePalette.theme(for: model.preferredColorScheme ?? colorScheme))
+                .background {
+                    if isAuthorized, scenePhase == .active, model.hostedMcpAllowed == true,
+                       let request = model.screenRequest {
+                        ScreenReviewHost(request: request, model: model)
+                            .id(request.requestId)
+                    }
+                }
                 .environment(model)
                 .environment(access)
                 .environment(isFixture && !showsMCPRenewalDemo ? nil : mcpRenewal)

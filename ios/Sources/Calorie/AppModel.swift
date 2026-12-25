@@ -41,6 +41,37 @@ final class AppModel {
     private var localCommandExclusions = 0
     private(set) var mcpExecutionNotice: String?
     private(set) var hostedState: HostedJournalState?
+    private(set) var screenRequest: ScreenRequest?
+    private(set) var answeringScreen = false
+    private var answeredScreenID: String?
+
+    func dismissScreen(_ request: ScreenRequest) {
+        guard screenRequest == request else { return }
+        answeredScreenID = request.requestId
+        screenRequest = nil
+    }
+
+    func answerScreen(_ request: ScreenRequest, jpeg: Data?) async throws {
+        guard !answeringScreen, screenRequest == request, request.valid, shouldSyncHosted, let state = hostedState,
+              state.phase == .active, state.mcpAllowed == true else { throw HostedJournalError.invalidResponse }
+        // A local decline is final, even if the best-effort acknowledgement
+        // is interrupted by a scene change or connectivity loss.
+        if jpeg == nil { dismissScreen(request) }
+        answeringScreen = true
+        defer { answeringScreen = false }
+        let generation = storeGeneration
+        let foreground = mcpRenewalForegroundGeneration
+        try await checkHostedOwner(state, generation: generation)
+        _ = try await requireHostedSigner(state)
+        guard generation == storeGeneration, foreground == mcpRenewalForegroundGeneration, shouldSyncHosted,
+              (jpeg == nil || screenRequest == request), request.valid, hostedState?.epoch == state.epoch,
+              hostedState?.consentRevision == state.consentRevision, hostedMcpAllowed == true,
+              !Task.isCancelled else { throw HostedJournalError.invalidResponse }
+        let payload = try request.answer(jpeg)
+        _ = try await hostedClient.request(.semantic, payload: payload, confirmed: true)
+        dismissScreen(request)
+    }
+
     private(set) var hostedBusy = false
     private(set) var hostedNotice: String?
     private(set) var hostedConflictResolutionDeferred = false
@@ -208,6 +239,9 @@ final class AppModel {
                     demo.mcpAllowed = true
                     demo.consentRevision = 2
                     hostedState = demo
+                    #if DEBUG
+                    screenRequest = ScreenRequest.demo(arguments)
+                    #endif
                 } else if arguments.contains("--fresh-demo") {
                     document = .sample
                     #if DEBUG
@@ -745,6 +779,7 @@ final class AppModel {
     /// owner as the journal. This check never creates a new owner binding.
     func setMCPRenewalForegroundActive(_ active: Bool) {
         guard active != mcpRenewalForegroundActive else { return }
+        if !active { screenRequest = nil }
         mcpRenewalForegroundActive = active
         mcpRenewalForegroundGeneration = UUID()
     }
@@ -1952,7 +1987,8 @@ final class AppModel {
     private func runHostedPass(_ initial: HostedJournalState, generation: UUID) async throws -> Bool {
         try await checkHostedOwner(initial, generation: generation)
         let signer = try await requireHostedSigner(initial)
-        let authority = try await hostedClient.authority()
+        let foreground = mcpRenewalForegroundGeneration
+        let (authority, pendingScreen) = try await hostedClient.foregroundStatus()
         try await checkHostedOwner(initial, generation: generation)
         guard authority.isValid, authority.epoch == initial.epoch, authority.state == .active,
               authority.sequence >= initial.cursor else { throw HostedJournalError.invalidResponse }
@@ -1981,7 +2017,13 @@ final class AppModel {
             guard try await pullHostedChanges(generation: generation, minimumSequence: max(authority.sequence, receiptSequence)) else { return false }
         }
         try await settleHostedStatus(generation: generation)
+        updateScreenRequest(pendingScreen, generation: generation, foreground: foreground)
         return true
+    }
+
+    private func updateScreenRequest(_ pending: ScreenRequest?, generation: UUID, foreground: UUID) {
+        guard generation == storeGeneration, foreground == mcpRenewalForegroundGeneration, shouldSyncHosted else { return }
+        screenRequest = hostedMcpAllowed == true && pending?.valid == true && pending?.requestId != answeredScreenID ? pending : nil
     }
 
     private func settleHostedStatus(generation: UUID, failed: Bool = false) async throws {

@@ -57,6 +57,12 @@ private actor HostedTransportFixture: CalorieHostedTransport {
     private var frozen = false
     private var cancelled = false
     private var mcpAllowed = false
+    private var pendingScreen: ScreenRequest?
+    private(set) var screenAnswers: [Data] = []
+    func requestScreen(_ request: ScreenRequest) { pendingScreen = request }
+    func foregroundStatus() async throws -> (HostedJournalAuthority, ScreenRequest?) {
+        (try await authority(), pendingScreen)
+    }
     private var consentRevision: Int64 = 1
     private(set) var authorizeCalls = 0
     private var frozenSequence = 0
@@ -122,6 +128,11 @@ private actor HostedTransportFixture: CalorieHostedTransport {
 
     func request(_ operation: HostedJournalOperation, payload: Data, confirmed: Bool) async throws -> Data {
         switch operation {
+        case .semantic:
+            guard confirmed else { throw HostedJournalError.confirmationRequired }
+            if let delay { try await Task.sleep(for: delay) }
+            screenAnswers.append(payload)
+            return Data("{}".utf8)
         case .stage:
             stageCalls.append(payload)
             let request = try CalorieHostedWire.decode(CalorieHostedWire.Stage.self, from: payload)
@@ -470,6 +481,89 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertEqual(after, prior + 2)
         XCTAssertFalse(native.isSyncing)
         XCTAssertEqual(native.cloudStatusText, "Up to date")
+    }
+
+    func testScreenStatusDecodingFailsClosedWithoutBreakingJournal() throws {
+        var status: [String: Any] = ["epoch": UUID().uuidString.lowercased(), "sequence": 2, "state": "active",
+                                     "consentRevision": 1, "nativeRevision": 1, "nativeAllowed": true, "mcpAllowed": true]
+        let id = String(repeating: "c", count: 64)
+        let expiry = Int64(Date.now.addingTimeInterval(110).timeIntervalSince1970 * 1000)
+        func decode() throws -> ScreenRequest? {
+            try ScreenRequest.decodeStatus(JSONSerialization.data(withJSONObject: status)).1
+        }
+        XCTAssertNil(try decode())
+        status["screenRequest"] = ["requestId": id, "expiresAt": expiry] as [String: Any]
+        XCTAssertEqual(try decode()?.requestId, id)
+        status["mcpAllowed"] = false
+        XCTAssertNil(try decode())
+        status["mcpAllowed"] = true
+        status["screenRequest"] = ["requestId": id, "expiresAt": 1] as [String: Any]
+        XCTAssertNil(try decode())
+        status["screenRequest"] = "invalid"
+        XCTAssertNil(try decode())
+        XCTAssertThrowsError(try ScreenRequest(requestId: id, expiresAt: 0).answer(nil))
+    }
+
+    func testDecliningClearsPreviewBeforeTheSignedReplyCompletes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (native, client, _) = try await settledHostedFixture(directory: directory)
+        let request = ScreenRequest(requestId: String(repeating: "b", count: 64),
+                                    expiresAt: Int64(Date.now.addingTimeInterval(90).timeIntervalSince1970 * 1000))
+        await client.requestScreen(request)
+        await native.checkHostedInForeground()
+        await client.simulateNetworkDelay(.milliseconds(100))
+        let decline = Task { try await native.answerScreen(request, jpeg: nil) }
+        try await waitForScreenReply(native)
+        XCTAssertNil(native.screenRequest)
+        try await decline.value
+        let replies = await client.screenAnswers
+        let payload = try JSONSerialization.jsonObject(with: XCTUnwrap(replies.first)) as? [String: Any]
+        XCTAssertTrue(payload?["jpeg"] is NSNull)
+        await client.simulateNetworkDelay(nil)
+        await native.checkHostedInForeground()
+        XCTAssertNil(native.screenRequest)
+    }
+
+    private func waitForScreenReply(_ native: AppModel) async throws {
+        for _ in 0..<100 where !native.answeringScreen { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(native.answeringScreen)
+    }
+
+    func testScreenRequiresForegroundAndExactRequestAndSendsOnlyOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (native, client, _) = try await settledHostedFixture(directory: directory)
+        let pending = ScreenRequest(requestId: String(repeating: "a", count: 64),
+                                    expiresAt: Int64(Date.now.addingTimeInterval(100).timeIntervalSince1970 * 1000))
+        await client.requestScreen(pending)
+        await native.checkHostedInForeground()
+        XCTAssertEqual(native.screenRequest, pending)
+        native.setMCPRenewalForegroundActive(false)
+        XCTAssertNil(native.screenRequest)
+        do { try await native.answerScreen(pending, jpeg: nil); XCTFail("Inactive") } catch {}
+        native.setMCPRenewalForegroundActive(true)
+        await native.checkHostedInForeground()
+        let before = await client.screenAnswers
+        XCTAssertTrue(before.isEmpty)
+        XCTAssertThrowsError(try pending.answer(Data(count: 240_001)))
+        let jpeg = Data([255, 216, 255, 217])
+        await client.simulateNetworkDelay(.milliseconds(80))
+        let sending = Task { try await native.answerScreen(pending, jpeg: jpeg) }
+        try await waitForScreenReply(native)
+        do { try await native.answerScreen(pending, jpeg: jpeg); XCTFail("Duplicate send") } catch {}
+        try await sending.value
+        XCTAssertFalse(native.answeringScreen)
+        await client.simulateNetworkDelay(nil)
+        await native.checkHostedInForeground()
+        XCTAssertNil(native.screenRequest)
+        do { try await native.answerScreen(pending, jpeg: jpeg); XCTFail("Replay") } catch {}
+        let answers = await client.screenAnswers
+        XCTAssertEqual(answers.count, 1)
+        let payload = try JSONSerialization.jsonObject(with: XCTUnwrap(answers.first)) as? [String: Any]
+        XCTAssertEqual(payload?["requestId"] as? String, pending.requestId)
+        XCTAssertEqual(payload?["jpeg"] as? String, jpeg.base64EncodedString())
+        XCTAssertTrue(try (JSONSerialization.jsonObject(with: pending.answer(nil)) as? [String: Any])?["jpeg"] is NSNull)
     }
 
     func testForegroundCheckKeepsSettledStatusAndImportsOneRemotePage() async throws {

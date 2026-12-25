@@ -6,13 +6,23 @@ protocol CalorieHostedTransport: Sendable {
     func localIdentityStatus() async throws -> HostedJournalIdentityStatus
     func localDeviceID() async throws -> String?
     func enroll(ticket: String, confirmed: Bool, beforeFinish: (@Sendable (String) async throws -> Void)?) async throws -> HostedJournalAuthority
+    func foregroundStatus() async throws -> (HostedJournalAuthority, ScreenRequest?)
     func authority() async throws -> HostedJournalAuthority
     func request(_ operation: HostedJournalOperation, payload: Data, confirmed: Bool) async throws -> Data
     func forgetRetiredEnrollment(confirmed: Bool) async throws
     func resetLocalKeyForRecovery(confirmed: Bool) async throws
 }
 
-extension HostedJournalClient: CalorieHostedTransport {}
+extension CalorieHostedTransport {
+    func foregroundStatus() async throws -> (HostedJournalAuthority, ScreenRequest?) { (try await authority(), nil) }
+}
+
+extension HostedJournalClient: CalorieHostedTransport {
+    func foregroundStatus() async throws -> (HostedJournalAuthority, ScreenRequest?) {
+        let data = try await request(.status, payload: Data("{}".utf8))
+        return try ScreenRequest.decodeStatus(data)
+    }
+}
 
 enum CalorieHostedReplicaError: LocalizedError {
     case signerChanged
