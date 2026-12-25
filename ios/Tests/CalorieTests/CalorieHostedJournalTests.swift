@@ -482,6 +482,27 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertEqual(native.cloudStatusText, "Up to date")
     }
 
+    func testScreenStatusDecodingFailsClosedWithoutBreakingJournal() throws {
+        var status: [String: Any] = ["epoch": UUID().uuidString.lowercased(), "sequence": 2, "state": "active",
+                                     "consentRevision": 1, "nativeRevision": 1, "nativeAllowed": true, "mcpAllowed": true]
+        let id = String(repeating: "c", count: 64)
+        let expiry = Int64(Date.now.addingTimeInterval(110).timeIntervalSince1970 * 1000)
+        func decode() throws -> ScreenRequest? {
+            try ScreenRequest.decodeStatus(JSONSerialization.data(withJSONObject: status)).1
+        }
+        XCTAssertNil(try decode())
+        status["screenRequest"] = ["requestId": id, "expiresAt": expiry] as [String: Any]
+        XCTAssertEqual(try decode()?.requestId, id)
+        status["mcpAllowed"] = false
+        XCTAssertNil(try decode())
+        status["mcpAllowed"] = true
+        status["screenRequest"] = ["requestId": id, "expiresAt": 1] as [String: Any]
+        XCTAssertNil(try decode())
+        status["screenRequest"] = "invalid"
+        XCTAssertNil(try decode())
+        XCTAssertThrowsError(try ScreenRequest(requestId: id, expiresAt: 0).answer(nil))
+    }
+
     func testScreenRequiresForegroundAndExactRequestAndSendsOnlyOnce() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

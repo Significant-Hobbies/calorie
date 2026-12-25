@@ -48,8 +48,13 @@ struct ScreenRequest: Decodable, Equatable, Sendable {
             rendered = window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
         }
         guard rendered else { return nil }
-        for quality: CGFloat in [0.88, 0.72, 0.52, 0.36] {
-            if let data = image.jpegData(compressionQuality: quality), data.count <= 240_000 { return data }
+        window.endEditing(true)
+        for scale: CGFloat in [1, 0.70, 0.48] {
+            let size = CGSize(width: image.size.width * format.scale * scale, height: image.size.height * format.scale * scale)
+            guard let candidate = scale == 1 ? image : image.preparingThumbnail(of: size) else { continue }
+            for quality: CGFloat in [0.88, 0.68, 0.48] {
+                if let data = candidate.jpegData(compressionQuality: quality), data.count <= 240_000 { return data }
+            }
         }
         return nil
     }
@@ -73,9 +78,11 @@ struct ScreenReviewHost: UIViewRepresentable {
 
     final class Panel: UIWindow {
         var reviewing = false
+        var bottom = false
         override var canBecomeKey: Bool { false }
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-            reviewing || (point.y >= safeAreaInsets.top && point.y <= safeAreaInsets.top + 64)
+            let start = bottom ? bounds.height - safeAreaInsets.bottom - 64 : safeAreaInsets.top
+            return reviewing || (point.y >= start && point.y <= start + 64)
         }
     }
 
@@ -88,7 +95,7 @@ struct ScreenReviewHost: UIViewRepresentable {
             let content = ScreenReview(request: request, model: model, capture: { [weak source] in
                 guard let source else { return nil }
                 return ScreenRequest.capture(source)
-            }, review: { [weak panel] in panel?.reviewing = $0 }, close: { [weak panel] in panel?.isHidden = true })
+            }, review: { [weak panel] in panel?.reviewing = $0 }, dock: { [weak panel] in panel?.bottom = $0 }, close: { [weak panel] in panel?.isHidden = true })
             let controller = UIHostingController(rootView: content)
             controller.view.backgroundColor = .clear
             panel.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
@@ -113,7 +120,9 @@ private struct ScreenReview: View {
     let model: AppModel
     let capture: () -> Data?
     let review: (Bool) -> Void
+    let dock: (Bool) -> Void
     let close: () -> Void
+    @State private var bottom = false
     @State private var preview: Data?
     @State private var busy = false
     @State private var failed = false
@@ -122,8 +131,16 @@ private struct ScreenReview: View {
         busy = true
         Task {
             do { try await model.answerScreen(request, jpeg: data); close() }
-            catch { failed = true; busy = false }
+            catch {
+                if data == nil { dismissLocally() }
+                else { failed = true; busy = false }
+            }
         }
+    }
+
+    private func dismissLocally() {
+        model.dismissScreen(request)
+        close()
     }
 
     var body: some View {
@@ -139,14 +156,25 @@ private struct ScreenReview: View {
                     .buttonStyle(.borderedProminent).tint(CaloriePalette.moss)
                     .foregroundStyle(CaloriePalette.onMoss).controlSize(.large)
                 HStack(spacing: 36) {
-                    Button("Retake") { self.preview = nil; failed = false; review(false) }
-                    Button("Decline") { respond(nil) }
+                    if request.valid {
+                        Button("Retake") { self.preview = nil; failed = false; review(false) }
+                    }
+                    Button(failed ? "Close" : "Decline") {
+                        if failed { dismissLocally() } else { respond(nil) }
+                    }
                 }.frame(minHeight: 44)
             } else {
-                HStack(spacing: 12) {
-                    Image(systemName: "viewfinder").foregroundStyle(CaloriePalette.mossStrong)
+                if bottom { Spacer() }
+                HStack(spacing: 8) {
+                    Button {
+                        bottom.toggle()
+                        dock(bottom)
+                    } label: {
+                        Image(systemName: bottom ? "arrow.up.to.line" : "arrow.down.to.line")
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.accessibilityLabel("Move screen request")
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(failed ? "Try again" : "AI screen request").font(.subheadline.bold())
+                        Text(failed ? "Preview unavailable" : "AI screen request").font(.subheadline.bold())
                         Text(request.requestId.prefix(6)).font(.caption.monospaced())
                             .foregroundStyle(CaloriePalette.mossStrong)
                     }
@@ -162,11 +190,11 @@ private struct ScreenReview: View {
                         Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
                     }.accessibilityLabel("Decline")
                 }
-                .padding(.leading, 16).padding(.trailing, 6).frame(height: 64)
-                .background(CaloriePalette.surface.ignoresSafeArea(edges: .top))
+                .padding(.horizontal, 6).frame(height: 64)
+                .background(CaloriePalette.surface.ignoresSafeArea(edges: bottom ? .bottom : .top))
                 .overlay(alignment: .bottom) { Divider() }
                 .dynamicTypeSize(...DynamicTypeSize.xLarge)
-                Spacer()
+                if !bottom { Spacer() }
             }
         }
         .padding(.horizontal, preview == nil ? 0 : 14).padding(.top, preview == nil ? 0 : 8)
@@ -174,9 +202,10 @@ private struct ScreenReview: View {
         .background { if preview != nil { CaloriePalette.paper.ignoresSafeArea() } }
         .foregroundStyle(CaloriePalette.leaf).tint(CaloriePalette.mossStrong)
         .disabled(busy)
+        .ignoresSafeArea(.keyboard)
         .task {
             try? await Task.sleep(for: .seconds(max(0, request.expiry.timeIntervalSinceNow)))
-            if !Task.isCancelled { close() }
+            if !Task.isCancelled && !busy { dismissLocally() }
         }
     }
 }

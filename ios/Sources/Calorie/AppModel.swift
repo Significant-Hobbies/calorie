@@ -44,6 +44,12 @@ final class AppModel {
     private(set) var screenRequest: ScreenRequest?
     private var answeredScreenID: String?
 
+    func dismissScreen(_ request: ScreenRequest) {
+        guard screenRequest == request else { return }
+        answeredScreenID = request.requestId
+        screenRequest = nil
+    }
+
     func answerScreen(_ request: ScreenRequest, jpeg: Data?) async throws {
         guard screenRequest == request, request.valid, shouldSyncHosted, let state = hostedState,
               state.phase == .active, state.mcpAllowed == true else { throw HostedJournalError.invalidResponse }
@@ -57,8 +63,7 @@ final class AppModel {
               !Task.isCancelled else { throw HostedJournalError.invalidResponse }
         let payload = try request.answer(jpeg)
         _ = try await hostedClient.request(.semantic, payload: payload, confirmed: true)
-        answeredScreenID = request.requestId
-        if screenRequest == request { screenRequest = nil }
+        dismissScreen(request)
     }
 
     private(set) var hostedBusy = false

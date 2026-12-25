@@ -19,6 +19,13 @@ final class CalorieUITests: XCTestCase {
             XCTAssertTrue(app.buttons[step == "Request" ? "Share once" : "Preview"].waitForExistence(timeout: 5))
         }
         XCTAssertFalse(app.buttons["Share once"].exists)
+        app.buttons["Move screen request"].tap()
+        app.buttons["Preview"].tap()
+        app.buttons["Share once"].tap()
+        // The isolated demo has no hosted transport.
+        XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 4))
+        app.buttons["Close"].tap()
+        XCTAssertTrue(app.buttons["Share once"].waitForNonExistence(timeout: 4))
     }
 
     func testWorkoutSetSurvivesSwitchingBackToFood() {
