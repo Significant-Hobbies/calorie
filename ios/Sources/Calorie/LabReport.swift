@@ -119,6 +119,11 @@ enum LabImport {
         var rows: [[String]] = []
         var values: [String] = []
         var field = ""
+        func finishRow() {
+            if !values.isEmpty || !field.isEmpty { rows.append(values + [field]) }
+            values = []
+            field = ""
+        }
         var quoted = false
         var chars = line.makeIterator()
         var current = chars.next()
@@ -128,16 +133,14 @@ enum LabImport {
                 if quoted && current == "\"" { field.append("\""); current = chars.next() }
                 else { quoted.toggle() }
             } else if character.isNewline && !quoted {
-                if !values.isEmpty || !field.isEmpty { rows.append(values + [field]) }
+                finishRow()
                 if headerOnly && !rows.isEmpty { return rows }
-                values = []
-                field = ""
             } else if character == "," && !quoted {
                 values.append(field)
                 field = ""
             } else { field.append(character) }
         }
-        if !values.isEmpty || !field.isEmpty { rows.append(values + [field]) }
+        finishRow()
         return rows
     }
 
