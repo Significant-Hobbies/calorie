@@ -156,7 +156,7 @@ private struct ScreenReview: View {
                 Image(uiImage: image).resizable().scaledToFit()
                     .clipShape(RoundedRectangle(cornerRadius: 14)).frame(maxHeight: .infinity)
                 if failed { Text("Couldn’t confirm delivery. Check the request in chat.").font(.footnote) }
-                Button(busy ? "Sharing…" : "Share once") { respond(preview) }
+                Button(busy || model.answeringScreen ? "Sharing…" : "Share once") { respond(preview) }
                     .buttonStyle(.borderedProminent).tint(CaloriePalette.moss)
                     .foregroundStyle(CaloriePalette.onMoss).controlSize(.large)
                 HStack(spacing: 36) {
@@ -178,7 +178,7 @@ private struct ScreenReview: View {
                             .frame(width: 44, height: 44).contentShape(Rectangle())
                     }.accessibilityLabel("Move screen request")
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(failed ? "Preview unavailable" : "AI screen request").font(.subheadline.bold())
+                        Text(model.answeringScreen ? "Sharing…" : failed ? "Preview unavailable" : "AI screen request").font(.subheadline.bold())
                         Text(request.requestId.prefix(6)).font(.caption.monospaced())
                             .foregroundStyle(CaloriePalette.mossStrong)
                     }

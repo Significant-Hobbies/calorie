@@ -54,6 +54,9 @@ final class AppModel {
     func answerScreen(_ request: ScreenRequest, jpeg: Data?) async throws {
         guard !answeringScreen, screenRequest == request, request.valid, shouldSyncHosted, let state = hostedState,
               state.phase == .active, state.mcpAllowed == true else { throw HostedJournalError.invalidResponse }
+        // A local decline is final, even if the best-effort acknowledgement
+        // is interrupted by a scene change or connectivity loss.
+        if jpeg == nil { dismissScreen(request) }
         answeringScreen = true
         defer { answeringScreen = false }
         let generation = storeGeneration
@@ -61,7 +64,7 @@ final class AppModel {
         try await checkHostedOwner(state, generation: generation)
         _ = try await requireHostedSigner(state)
         guard generation == storeGeneration, foreground == mcpRenewalForegroundGeneration, shouldSyncHosted,
-              screenRequest == request, request.valid, hostedState?.epoch == state.epoch,
+              (jpeg == nil || screenRequest == request), request.valid, hostedState?.epoch == state.epoch,
               hostedState?.consentRevision == state.consentRevision, hostedMcpAllowed == true,
               !Task.isCancelled else { throw HostedJournalError.invalidResponse }
         let payload = try request.answer(jpeg)

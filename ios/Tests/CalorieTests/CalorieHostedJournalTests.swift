@@ -504,6 +504,32 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertThrowsError(try ScreenRequest(requestId: id, expiresAt: 0).answer(nil))
     }
 
+    func testDecliningClearsPreviewBeforeTheSignedReplyCompletes() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (native, client, _) = try await settledHostedFixture(directory: directory)
+        let request = ScreenRequest(requestId: String(repeating: "b", count: 64),
+                                    expiresAt: Int64(Date.now.addingTimeInterval(90).timeIntervalSince1970 * 1000))
+        await client.requestScreen(request)
+        await native.checkHostedInForeground()
+        await client.simulateNetworkDelay(.milliseconds(100))
+        let decline = Task { try await native.answerScreen(request, jpeg: nil) }
+        try await waitForScreenReply(native)
+        XCTAssertNil(native.screenRequest)
+        try await decline.value
+        let replies = await client.screenAnswers
+        let payload = try JSONSerialization.jsonObject(with: XCTUnwrap(replies.first)) as? [String: Any]
+        XCTAssertTrue(payload?["jpeg"] is NSNull)
+        await client.simulateNetworkDelay(nil)
+        await native.checkHostedInForeground()
+        XCTAssertNil(native.screenRequest)
+    }
+
+    private func waitForScreenReply(_ native: AppModel) async throws {
+        for _ in 0..<100 where !native.answeringScreen { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(native.answeringScreen)
+    }
+
     func testScreenRequiresForegroundAndExactRequestAndSendsOnlyOnce() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -524,8 +550,7 @@ final class CalorieHostedJournalTests: XCTestCase {
         let jpeg = Data([255, 216, 255, 217])
         await client.simulateNetworkDelay(.milliseconds(80))
         let sending = Task { try await native.answerScreen(pending, jpeg: jpeg) }
-        for _ in 0..<100 where !native.answeringScreen { await Task.yield() }
-        XCTAssertTrue(native.answeringScreen)
+        try await waitForScreenReply(native)
         do { try await native.answerScreen(pending, jpeg: jpeg); XCTFail("Duplicate send") } catch {}
         try await sending.value
         XCTAssertFalse(native.answeringScreen)
