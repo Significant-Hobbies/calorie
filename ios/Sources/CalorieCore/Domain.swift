@@ -324,6 +324,7 @@ public struct CalorieDocument: Codable, Equatable, Sendable {
     public var weightEntries: [WeightEntry]
     public var routines: [MedicationRoutine]
     public var routineCheckIns: [RoutineCheckIn]
+    public var workouts: [Workout]?
     public var goalCycleSessions: [GoalCycleSession]? = nil
     public var cycle: CycleContext
     public var dailyNotes: [String: String]

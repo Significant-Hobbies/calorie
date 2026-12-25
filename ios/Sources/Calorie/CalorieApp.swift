@@ -34,6 +34,7 @@ struct CalorieApp: App {
             content
                 .smTheme(CaloriePalette.theme(for: model.preferredColorScheme ?? colorScheme))
                 .environment(model)
+                .environment(access)
                 .environment(isFixture && !showsMCPRenewalDemo ? nil : mcpRenewal)
                 .environment(isFixture && !showsMCPExecutionDemo ? nil : mcpExecution)
                 .preferredColorScheme(isAuthorized ? model.preferredColorScheme : nil)
@@ -169,7 +170,10 @@ struct CalorieApp: App {
     @ViewBuilder
     private var content: some View {
         #if DEBUG
-        if fixture?.isCleanup == true {
+        if isDemo && ProcessInfo.processInfo.arguments.contains("--health-demo") {
+            NavigationStack { HealthView(owner: "synthetic-health-demo") }
+                .preferredColorScheme(.dark)
+        } else if fixture?.isCleanup == true {
             Text("Test journal cleaned")
         } else if isFixture {
             RootView()
@@ -188,6 +192,21 @@ struct CalorieApp: App {
         switch access.state {
         case .checking:
             ProgressView("Opening Calorie…").botanicalBackground()
+        case .waitingForUnlock:
+            VStack(spacing: 20) {
+                Label("Unlock your iPhone to resume Calorie", systemImage: "lock")
+                Button("Try again") { Task { await access.refresh() } }
+                    .buttonStyle(BotanicalButtonStyle())
+                Button("Return to sign-in") { access.showSignInAfterUnlockFailure() }
+            }.padding().botanicalBackground()
+                .task(id: scenePhase) {
+                    guard scenePhase == .active else { return }
+                    for _ in 0..<5 {
+                        guard !Task.isCancelled, access.state == .waitingForUnlock else { return }
+                        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                        await access.refresh()
+                    }
+                }
         case .locked:
             CalorieSignInView(access: access)
         case .authorized:

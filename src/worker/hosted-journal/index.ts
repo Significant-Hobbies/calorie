@@ -160,6 +160,10 @@ export class HostedJournalRpc {
         'delete_journal_record',
         'log_saved_food',
         'set_daily_context',
+        'save_workout',
+        'delete_workout',
+        'confirm_report_import',
+        'delete_report',
         'set_routine_check_in',
       ].includes(input?.tool ?? '');
       const safe = safeError(error, uncertain);

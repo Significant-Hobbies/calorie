@@ -265,6 +265,146 @@ final class CalorieHostedJournalTests: XCTestCase {
         return (native, client, store)
     }
 
+    func testCreatineIsIndependentOfOtherMedicineAndFood() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, _, store) = try await settledHostedFixture(directory: root)
+        model.setMCPRenewalForegroundActive(false)
+        let original = model.document
+        let other = try XCTUnwrap(original.routines.first)
+        let supplement = MedicationRoutine(name: "Creatine", period: .either)
+        let date = Date.now
+        await model.saveRoutine(supplement)
+        await model.setRoutine(other, on: date, completed: true)
+        await model.setRoutine(supplement, on: date, completed: true)
+        await model.setRoutine(supplement, on: date, completed: true)
+        await model.toggleArchive(supplement)
+        let journal = try await store.load()
+        XCTAssertTrue(journal.isRoutineComplete(other.id, on: date))
+        XCTAssertTrue(journal.isRoutineComplete(supplement.id, on: date))
+        XCTAssertEqual(journal.routineCheckIns.filter { $0.routineID == supplement.id }.count, 1)
+        XCTAssertEqual(journal.foodEntries, original.foodEntries)
+        XCTAssertEqual(journal.totals(on: date), original.totals(on: date))
+    }
+
+    func testSharedLabsSurviveLostReceiptAndStayOutOfFoodAndOriginals() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (first, client, store) = try await settledHostedFixture(directory: root)
+        let before = try XCTUnwrap(HostedHealth(first.hostedState))
+        let secondStore = CalorieStore(fileURL: root.appending(path: "replica/journal.json"))
+        try await secondStore.saveEnvelope(store.loadEnvelope())
+        let second = model(store: secondStore, source: HostedSourceFixture(marker: true), client: client, mirror: HostedMirrorFixture())
+        await second.load()
+        var report = LabReport(patient: "Example", lab: "Test", confirmed: true, pages: ["PRIVATE TEXT", "page two"])
+        report.rows = [LabReading(label: "Lp(a)", result: "<12", unit: "mg/dL", page: 2, verified: true)]
+        let id = report.id.uuidString.lowercased()
+        let update = try before.mutation(kind: "labReport", id: id, data: SharedLab(report))
+        XCTAssertFalse(try XCTUnwrap(update.payload).contains("PRIVATE TEXT"))
+        first.setMCPRenewalForegroundActive(false)
+        try await first.enqueueHealth(update, epoch: before.epoch, revision: before.revision)
+        let pending = try await store.loadEnvelope()
+        XCTAssertEqual(pending.hosted?.outbox.first?.mutations.first, update)
+        first.setMCPRenewalForegroundActive(true)
+        await first.syncNow()
+        await first.syncNow()
+        await first.syncNow()
+        await second.syncNow()
+        let received = try XCTUnwrap(HostedHealth(second.hostedState))
+        let saved = try XCTUnwrap(received.merged([]).first)
+        XCTAssertTrue(saved.ready)
+        XCTAssertEqual(saved.rows, report.rows)
+        XCTAssertTrue(saved.pages.isEmpty)
+        XCTAssertEqual(try received.merged([report]).count, 1)
+        XCTAssertEqual(second.document.foodEntries, first.document.foodEntries)
+        do {
+            try await second.enqueueHealth(update, epoch: before.epoch, revision: before.revision)
+            XCTFail("Stale edit accepted")
+        } catch LabIssue.stale {}
+        let deletion = try received.mutation(kind: "labReport", id: id, data: Optional<SharedLab>.none)
+        try await second.enqueueHealth(deletion, epoch: received.epoch, revision: received.revision)
+        await second.syncNow()
+        while second.isSyncing { await Task.yield() }
+        await first.syncNow()
+        let deleted = try XCTUnwrap(HostedHealth(first.hostedState))
+        XCTAssertTrue(try deleted.merged([report]).isEmpty)
+    }
+
+    func testHostedWorkoutRetryAndSecondReplicaDeletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (first, client, store) = try await settledHostedFixture(directory: root)
+        let secondStore = CalorieStore(fileURL: root.appending(path: "replica/journal.json"))
+        try await secondStore.saveEnvelope(store.loadEnvelope())
+        let second = model(store: secondStore, source: HostedSourceFixture(marker: true), client: client, mirror: HostedMirrorFixture())
+        await second.load()
+        first.setMCPRenewalForegroundActive(false)
+        let start = Workout("Legs", exercises: [Exercise("Squat")], now: Date(timeIntervalSince1970: 1_800_000_000))
+        await first.saveWorkout(start)
+        first.setMCPRenewalForegroundActive(true)
+        await first.syncNow()
+        XCTAssertEqual(first.hostedPendingCount, 1)
+        await first.syncNow()
+        XCTAssertEqual(first.hostedPendingCount, 0)
+        let attempts = await client.commitCalls
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(attempts.first, attempts.last)
+        await second.syncNow()
+        XCTAssertEqual(second.document.training, [start])
+        await second.syncNow()
+        XCTAssertEqual(second.document.training, [start])
+        first.setMCPRenewalForegroundActive(false)
+        await first.saveWorkout(nil, replacing: start)
+        first.setMCPRenewalForegroundActive(true)
+        await first.syncNow()
+        await second.syncNow()
+        XCTAssertTrue(second.document.training.isEmpty)
+        XCTAssertEqual(first.document.foodEntries, second.document.foodEntries)
+    }
+
+    func testTrainingSurvivesRelaunchAndRejectsStaleSets() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (model, _, store) = try await settledHostedFixture(directory: root)
+        model.setMCPRenewalForegroundActive(false)
+        let original = model.document
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let start = Workout("Legs", exercises: [Exercise("Squat", sets: [TrainingSet(kg: 65), TrainingSet()])], now: now)
+        let started = await model.saveWorkout(start)
+        XCTAssertTrue(started)
+        var edit = start
+        edit.exercises[0].sets[0].completed = now
+        edit.restUntil = now.addingTimeInterval(90)
+        let logged = await model.saveWorkout(edit, replacing: start)
+        XCTAssertTrue(logged)
+        let stale = await model.saveWorkout(nil, replacing: start)
+        XCTAssertFalse(stale)
+        let recovered = try await store.loadEnvelope()
+        XCTAssertEqual(recovered.document.currentWorkout, edit)
+        XCTAssertEqual(recovered.document.foodEntries, original.foodEntries)
+        XCTAssertEqual(recovered.document.weightEntries, original.weightEntries)
+        XCTAssertEqual(recovered.hosted?.outbox.map { $0.mutations.map(\.kind) }, [["workout"], ["workout"]])
+        var skewed = edit
+        skewed.finish(at: now.addingTimeInterval(-60))
+        XCTAssertEqual(skewed.ended, now)
+        var done = edit
+        done.finish(at: now.addingTimeInterval(300))
+        let finished = await model.saveWorkout(done, replacing: edit)
+        XCTAssertTrue(finished)
+        XCTAssertNil(model.document.currentWorkout)
+        XCTAssertEqual(model.document.history.first?.exercises.first?.sets.count, 1)
+        XCTAssertNil(done.restUntil)
+        let copy = done.copy()
+        XCTAssertEqual(copy.count, 0)
+        XCTAssertNotEqual(copy.id, done.id)
+        let deleted = await model.saveWorkout(nil, replacing: done)
+        XCTAssertTrue(deleted)
+        let final = try await store.loadEnvelope()
+        XCTAssertTrue(final.document.training.isEmpty)
+        XCTAssertEqual(final.hosted?.outbox.count, 4)
+        XCTAssertNil(final.hosted?.outbox.last?.mutations.first?.payload)
+    }
+
     func testSettledHostedSyncCoalescesOverlappingChecksWithoutFetchingEmptyPages() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -158,3 +158,69 @@ enum CalorieHostedWire {
         return result
     }
 }
+
+struct HostedHealth {
+    let epoch: String
+    let revision: Int64?
+    let enabled: Bool
+    var access: HealthAccess
+    var records: [String: HostedVersionedRecord]
+    var pending: Set<String>
+    static func handles(_ kind: String) -> Bool { kind == "labReport" || kind == "healthAccess" }
+
+    static func validate(_ record: HostedJournalRecord) throws {
+        guard record.validVersion, UUID(uuidString: record.id)?.uuidString.lowercased() == record.id,
+              (record.payload?.utf8.count ?? 0) <= 100_000 else { throw HostedJournalError.invalidResponse }
+        guard let payload = record.payload else { return }
+        if record.kind == "labReport" {
+            let lab = try decode(payload)
+            guard lab.id.uuidString.lowercased() == record.id else { throw HostedJournalError.invalidResponse }
+            try lab.validate()
+        } else {
+            let status = try JSONDecoder().decode(HealthAccess.self, from: Data(payload.utf8))
+            guard status.recordType == "healthAccess", status.id == HealthAccess.key,
+                  record.id == status.id else { throw HostedJournalError.invalidResponse }
+        }
+    }
+
+    static func decode(_ payload: String) throws -> SharedLab {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(SharedLab.self, from: Data(payload.utf8))
+    }
+
+    init?(_ state: HostedJournalState?) {
+        guard let state, state.phase == .active, let epoch = state.epoch else { return nil }
+        self.epoch = epoch
+        revision = state.consentRevision
+        enabled = state.mcpAllowed == true && revision != nil
+        access = HealthAccess(consentRevision: revision ?? 0)
+        records = state.records.filter { Self.handles($0.value.record.kind) }
+        pending = Set(state.outbox.flatMap(\.mutations).filter { Self.handles($0.kind) }.map(\.key))
+        let key = "healthAccess:" + HealthAccess.key
+        let queued = state.outbox.flatMap(\.mutations).last { $0.key == key }
+        if enabled, let raw = queued?.payload ?? records[key]?.record.payload,
+           let grant = try? JSONDecoder().decode(HealthAccess.self, from: Data(raw.utf8)),
+           grant.consentRevision == revision { access = grant }
+    }
+
+    func merged(_ local: [LabReport]) throws -> [LabReport] {
+        var items = local
+        for value in records.values where value.record.kind == "labReport" {
+            let index = items.firstIndex { $0.id.uuidString.lowercased() == value.record.id }
+            let original = index.map { items.remove(at: $0) }
+            guard let payload = value.record.payload else { continue }
+            let lab = try Self.decode(payload)
+            items.append(lab.report(version: Int(value.sequence), original: original))
+        }
+        return items.sorted { $0.collected > $1.collected }
+    }
+
+    func mutation<T: Encodable>(kind: String, id: String, data: T?) throws -> HostedJournalMutation {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let payload = try data.map { String(decoding: try encoder.encode($0), as: UTF8.self) }
+        return HostedJournalMutation(kind: kind, id: id, payload: payload,
+                                     expectedVersion: records[kind + ":" + id]?.record.version)
+    }
+}

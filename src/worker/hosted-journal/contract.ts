@@ -1,5 +1,6 @@
+import { labReport, healthAccess, workout } from './health-input';
 import { z } from 'zod';
-import { journalName, recordKind, type RecordKind } from '../icloud-records';
+import { journalName, recordKind as journalKind } from '../icloud-records';
 
 import {
   type HostedPrincipal,
@@ -15,6 +16,9 @@ import { describeJournalSchema } from '../icloud-records';
 
 export { HostedJournalError, byteLength };
 export type { HostedPrincipal };
+const recordKind = journalKind.or(z.enum(['workout', 'healthAccess', 'labReport']));
+export type NativeKind = z.infer<typeof recordKind>;
+type RecordKind = NativeKind;
 const uuid = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu);
 const integer = z.number().int().safe();
 const timestamp = z.iso.datetime({ offset: true });
@@ -80,6 +84,21 @@ export const nativeSchemas = {
     recordType: z.literal('checkIn'),
     routineID: uuid,
     date: timestamp,
+  }),
+  labReport,
+  healthAccess,
+  workout: workout.refine((workout) => {
+    const sets = workout.exercises.flatMap((exercise) => exercise.sets);
+    return (
+      sets.length <= 200 &&
+      new Set(sets.map((set) => set.id.toLowerCase())).size === sets.length &&
+      new Set(workout.exercises.map((exercise) => exercise.id.toLowerCase())).size ===
+        workout.exercises.length &&
+      (!workout.ended ||
+        (!workout.template &&
+          Date.parse(workout.ended) >= Date.parse(workout.started) &&
+          sets.some((set) => set.completed)))
+    );
   }),
   goalCycle: z.looseObject({
     id: uuid,
@@ -179,7 +198,9 @@ export type HostedToolRequest = {
 };
 
 function validateNativeRecord(record: NativeRecord) {
-  const id = journalName(record.kind, record.id).id;
+  const id = isExtended(record.kind)
+    ? uuid.parse(record.id).toLowerCase()
+    : journalName(record.kind, record.id).id;
   if (record.id !== id)
     throw new HostedJournalError('invalid_record', 'Use the canonical native record ID.');
   if (record.payload === null) return;
@@ -202,5 +223,9 @@ export const calorieRecordPolicy: JournalRecordPolicy<RecordKind> = {
     kind,
     id: journalName(kind).id,
   })),
-  canDelete: (kind) => describeJournalSchema(kind).deletable,
+  canDelete: (kind) => isExtended(kind) || describeJournalSchema(kind).deletable,
 };
+
+export function isExtended(kind: NativeKind): kind is 'labReport' | 'healthAccess' | 'workout' {
+  return kind === 'labReport' || kind === 'healthAccess' || kind === 'workout';
+}

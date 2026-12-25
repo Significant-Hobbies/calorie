@@ -1046,6 +1046,243 @@ describe('isolated hosted journal SQL authority', () => {
     );
   }, 120_000);
 
+  it('requires independent health consent and round trips confirmed results and training through the native feed', async () => {
+    const owner = {
+      ...principal,
+      subject: 'google-oauth2|labs',
+      appleOwnerFingerprint: await sha256('labs'),
+    };
+    const auth = await qualify(owner, await sha256('migration-labs'));
+    const { epoch, consentRevision, nativeRevision } = auth;
+    const authorization = await bearer('calorie.read calorie.write', owner.subject);
+    const call = (tool: string, args: unknown, token = authorization) =>
+      rpc.tool(owner, { authorization: token, epoch, consentRevision, tool, args });
+    const request = () => ({ requestId: crypto.randomUUID(), confirm: true });
+    const access = {
+      recordType: 'healthAccess',
+      id: '00000000-0000-4000-8000-000000000099',
+      consentRevision,
+      reports: true,
+      workouts: true,
+    };
+    const grant = async (reports: boolean, expectedVersion: string | null) =>
+      unwrap(
+        await rpc.nativeCommit(owner, {
+          epoch,
+          nativeRevision,
+          requestId: crypto.randomUUID(),
+          mutations: [
+            {
+              kind: 'healthAccess',
+              id: access.id,
+              payload: JSON.stringify({ ...access, reports }),
+              expectedVersion,
+            },
+          ],
+        })
+      );
+    expect(await call('list_reports', {})).toMatchObject({
+      ok: false,
+      error: { code: 'consent_changed' },
+    });
+    const granted = await grant(true, null);
+    const report = {
+      recordType: 'labReport',
+      id: crypto.randomUUID(),
+      patient: 'Synthetic',
+      lab: 'Test lab',
+      collected: stamp,
+      timed: true,
+      zone: 'UTC',
+      rows: [
+        {
+          id: crypto.randomUUID(),
+          label: 'Serum ferritin',
+          result: '<12',
+          unit: 'ng/mL',
+          verified: true,
+          page: 2,
+        },
+      ],
+    };
+    const proposal = { report, expectedVersion: null };
+    const preview = unwrap(await call('stage_report_import', proposal)) as { preview: string };
+    expect(unwrap(await call('list_reports', {}))).toMatchObject({ items: [] });
+    const confirmed = { ...request(), ...proposal, preview: preview.preview };
+    expect(
+      await call('confirm_report_import', confirmed, await bearer('calorie.read', owner.subject))
+    ).toMatchObject({ ok: false });
+    expect(
+      await call('confirm_report_import', { ...confirmed, report: { ...report, lab: 'Altered' } })
+    ).toMatchObject({ ok: false });
+    expect(await call('confirm_report_import', { ...confirmed, confirm: false })).toMatchObject({
+      ok: false,
+    });
+    const saved = await call('confirm_report_import', confirmed);
+    const version = publicRecord(saved).version;
+    expect(await call('confirm_report_import', confirmed)).toEqual(saved);
+    expect(await call('get_report', { id: report.id }, writeAuthorization)).toMatchObject({
+      ok: false,
+    });
+    expect(unwrap(await call('get_history', { marker: 'Ferritin' }))).toMatchObject({
+      items: [{ row: { result: '<12', page: 2 } }],
+    });
+    const second = { ...report, id: crypto.randomUUID() };
+    const copy = unwrap(
+      await call('stage_report_import', { report: second, expectedVersion: null })
+    ) as { preview: string };
+    expect(copy).toMatchObject({ duplicates: [report.id] });
+    const duplicate = { ...confirmed, ...request(), report: second, preview: copy.preview };
+    expect(await call('confirm_report_import', duplicate)).toMatchObject({ ok: false });
+    unwrap(await call('confirm_report_import', { ...duplicate, keepSeparate: true }));
+    expect(
+      unwrap(await call('compare_reports', { earlier: report.id, later: second.id }))
+    ).toMatchObject({ items: [{ delta: null }] });
+    const correction = {
+      report: { ...report, rows: [{ ...report.rows[0], result: '18' }] },
+      expectedVersion: version,
+    };
+    const staged = unwrap(await call('stage_report_import', correction)) as { preview: string };
+    const updated = publicRecord(
+      await call('confirm_report_import', {
+        ...request(),
+        ...correction,
+        preview: staged.preview,
+        keepSeparate: true,
+      })
+    );
+    expect(
+      await call('delete_report', { ...request(), id: report.id, expectedVersion: version })
+    ).toMatchObject({ ok: false });
+    unwrap(
+      await call('delete_report', { ...request(), id: report.id, expectedVersion: updated.version })
+    );
+    expect(await call('get_report', { id: report.id })).toMatchObject({ ok: false });
+    const workout = {
+      id: crypto.randomUUID(),
+      recordType: 'workout',
+      name: 'Pull',
+      template: false,
+      started: stamp,
+      ended: stamp,
+      exercises: [
+        {
+          name: 'Row',
+          id: crypto.randomUUID(),
+          paired: false,
+          sets: [{ id: crypto.randomUUID(), kg: 20, reps: 10, warmup: false, completed: stamp }],
+        },
+      ],
+    };
+    const session = { ...request(), workout, expectedVersion: null };
+    const logged = await call('save_workout', session);
+    expect(await call('save_workout', session)).toEqual(logged);
+    expect(unwrap(await call('list_workouts', { exercise: 'row' }))).toMatchObject({
+      items: [{ name: 'Pull' }],
+    });
+    expect(unwrap(await call('get_workout', { id: workout.id }))).toMatchObject({ data: workout });
+    const changes = unwrap(
+      await rpc.changes(owner, { epoch, nativeRevision, cursor: granted.sequence, limit: 20 })
+    );
+    expect(changes.changes.map((v) => v.record.id)).toEqual([
+      report.id,
+      second.id,
+      report.id,
+      report.id,
+      workout.id,
+    ]);
+    expect(changes.changes[3].record.payload).toBeNull();
+    const dates = { start: '2026-10-31', end: '2026-11-01', timezone: 'UTC' };
+    expect(unwrap(await call('get_daily_metrics', dates))).toMatchObject({
+      items: [
+        { coverage: 'unknown', nutrition: null },
+        { events: expect.arrayContaining([expect.objectContaining({ kind: 'workout', sets: 1 })]) },
+      ],
+    });
+    expect(unwrap(await call('list_events', dates))).toMatchObject({
+      items: expect.arrayContaining([expect.objectContaining({ name: 'Pull' })]),
+    });
+    unwrap(
+      await call('create_journal_record', {
+        kind: 'waterEntry',
+        id: crypto.randomUUID(),
+        data: { timestamp: '2026-10-31T05:30:00Z', millilitres: 150 },
+        confirm: true,
+      })
+    );
+    expect(unwrap(await call('get_daily_metrics', dates))).toMatchObject({
+      items: [
+        { nutrition: null, waterMl: 150 },
+        { nutrition: { proteinG: 4 }, waterMl: 200 },
+      ],
+    });
+    await grant(false, granted.records[0].version);
+    expect(await call('list_markers', {})).toMatchObject({ ok: false });
+    expect(await call('confirm_report_import', confirmed)).toMatchObject({ ok: false });
+    unwrap(
+      await call('delete_workout', {
+        ...request(),
+        id: workout.id,
+        expectedVersion: publicRecord(logged).version,
+      })
+    );
+  });
+  it('replays native workouts once and keeps them outside journal MCP grants', async () => {
+    const id = crypto.randomUUID();
+    const workout = {
+      id,
+      recordType: 'workout',
+      started: stamp,
+      name: 'Legs',
+      template: false,
+      exercises: [
+        {
+          id: crypto.randomUUID(),
+          name: 'Squat',
+          paired: false,
+          sets: [{ id: crypto.randomUUID(), kg: 55, reps: 8, warmup: false, completed: stamp }],
+        },
+      ],
+    };
+    const commit = {
+      epoch: active.epoch,
+      nativeRevision: active.nativeRevision,
+      requestId: crypto.randomUUID(),
+      mutations: [
+        { kind: 'workout' as const, id, payload: JSON.stringify(workout), expectedVersion: null },
+      ],
+    };
+    const result = unwrap(await rpc.nativeCommit(principal, commit));
+    expect(unwrap(await rpc.nativeCommit(principal, commit))).toEqual(result);
+    expect(result.records[0].payload).toBe(commit.mutations[0].payload);
+    expect(await tool('get_journal_record', { kind: 'workout', id })).toMatchObject({ ok: false });
+    const invalid = { ...workout, exercises: [...workout.exercises, ...workout.exercises] };
+    expect(
+      await rpc.nativeCommit(principal, {
+        ...commit,
+        requestId: crypto.randomUUID(),
+        mutations: [
+          {
+            ...commit.mutations[0],
+            expectedVersion: result.records[0].version,
+            payload: JSON.stringify(invalid),
+          },
+        ],
+      })
+    ).toMatchObject({ ok: false });
+    expect(
+      unwrap(
+        await rpc.nativeCommit(principal, {
+          ...commit,
+          requestId: crypto.randomUUID(),
+          mutations: [
+            { ...commit.mutations[0], expectedVersion: result.records[0].version, payload: null },
+          ],
+        })
+      ).records[0].payload
+    ).toBeNull();
+  });
+
   it('keeps native CAS batches atomic, preserves exact payload and handles concurrent writers', async () => {
     const current = publicRecord(await tool('get_journal_record', { kind: 'food', id: foodId }));
     const payload = JSON.stringify({

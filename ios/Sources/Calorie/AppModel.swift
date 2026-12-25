@@ -93,6 +93,7 @@ final class AppModel {
         interactionMetricsEnabled = !arguments.contains(where: {
             $0.hasSuffix("-demo") || $0 == "--persistent-ui-fixture" || $0 == "--cleanup-persistent-ui-fixture"
         })
+        if arguments.contains("--workout-demo") || arguments.contains("--live-demo") { selectedTab = 4 }
         if arguments.contains("--progress-demo") { selectedTab = 1 }
         if arguments.contains("--foods-demo") { selectedTab = 2 }
         if arguments.contains("--you-demo") { selectedTab = 3 }
@@ -209,6 +210,20 @@ final class AppModel {
                     hostedState = demo
                 } else if arguments.contains("--fresh-demo") {
                     document = .sample
+                    #if DEBUG
+                    if arguments.contains("--medicine-demo") {
+                        let routine = MedicationRoutine(name: "Creatine", period: .either)
+                        document.routines.insert(routine, at: 0)
+                        document.toggleRoutine(routine.id)
+                    }
+                    if arguments.contains("--live-demo") {
+                        var session = Workout.starters[0].copy(now: Date.now.addingTimeInterval(-1122))
+                        session.exercises[0].sets = (0..<3).map { _ in TrainingSet(kg: 60) }
+                        session.exercises[0].sets[0].completed = .now
+                        session.restUntil = Date.now.addingTimeInterval(90)
+                        document.workouts = [session]
+                    }
+                    #endif
                 } else {
                     let envelope = try await store.loadEnvelope()
                     document = envelope.document
@@ -235,7 +250,7 @@ final class AppModel {
     }
 
     func shouldPresentCalorieOnboarding(completed: Bool) -> Bool {
-        let hasLocalActivity = !document.foodEntries.isEmpty
+        let hasLocalActivity = !document.training.isEmpty || !document.foodEntries.isEmpty
             || !document.waterEntries.isEmpty
             || !document.weightEntries.isEmpty
             || !document.routineCheckIns.isEmpty
@@ -357,15 +372,21 @@ final class AppModel {
         return true
     }
 
+    @discardableResult
+    func saveWorkout(_ next: Workout?, replacing previous: Workout? = nil) async -> Bool {
+        await mutate { try $0.updateWorkout(from: previous, to: next) }
+    }
+
     func addWater(_ millilitres: Int) async {
         let date = selectedDate
         await mutate { $0.addWater(millilitres, at: date) }
     }
 
-    func toggleRoutine(_ routine: MedicationRoutine) async {
-        let date = selectedDate
-        await mutate {
-            $0.toggleRoutine(routine.id, on: date)
+    func setRoutine(_ routine: MedicationRoutine, on date: Date, completed: Bool) async {
+        await mutate { journal in
+            guard journal.routines.contains(where: { $0.id == routine.id && !$0.isArchived }),
+                  journal.isRoutineComplete(routine.id, on: date) != completed else { return }
+            journal.toggleRoutine(routine.id, on: date)
         }
     }
 
@@ -959,6 +980,9 @@ final class AppModel {
         for checkIn in doc.routineCheckIns {
             records.append(try await make(name: "checkin-\(checkIn.id.uuidString.lowercased())", entity: checkIn, recordType: "checkIn"))
         }
+        for workout in doc.training {
+            records.append(try await make(name: "workout-\(workout.id.uuidString.lowercased())", entity: workout, recordType: "workout"))
+        }
         for session in doc.goalCycleSessions ?? [] {
             records.append(try await make(name: "goalcycle-\(session.id.uuidString.lowercased())", entity: session, recordType: "goalCycle"))
         }
@@ -1071,7 +1095,7 @@ final class AppModel {
                 if record.payload == nil { return }
                 throw CalorieMirrorError.invalidEntity(record.name)
             }
-        case .food, .foodEntry, .waterEntry, .weightEntry, .routine, .checkIn, .goalCycle:
+        case .food, .foodEntry, .waterEntry, .weightEntry, .routine, .checkIn, .workout, .goalCycle:
             guard let expectedID = CalorieMirrorNaming.entityID(of: record.name) else {
                 throw CalorieMirrorError.invalidEntity(record.name)
             }
@@ -1092,6 +1116,7 @@ final class AppModel {
         case .weightEntry: try? decode(WeightEntry.self, from: payload).id
         case .routine: try? decode(MedicationRoutine.self, from: payload).id
         case .checkIn: try? decode(RoutineCheckIn.self, from: payload).id
+        case .workout: (try? decode(Workout.self, from: payload)).flatMap { $0.isValid ? $0.id : nil }
         case .goalCycle: try? decode(GoalCycleSession.self, from: payload).id
         case .profile, .cycleContext, .theme, .dailyNote: nil
         }
@@ -1148,7 +1173,7 @@ final class AppModel {
         to document: inout CalorieDocument
     ) throws -> Bool {
         switch kind {
-        case .food, .foodEntry, .waterEntry, .weightEntry, .routine, .checkIn, .goalCycle:
+        case .food, .foodEntry, .waterEntry, .weightEntry, .routine, .checkIn, .workout, .goalCycle:
             return try applyCollectionUpsert(kind: kind, payload: payload, to: &document)
         case .profile, .cycleContext, .theme, .dailyNote:
             return try applySingletonUpsert(kind: kind, payload: payload, to: &document)
@@ -1173,6 +1198,11 @@ final class AppModel {
             return upsert(try decode(MedicationRoutine.self, from: payload), into: &document.routines)
         case .checkIn:
             return upsert(try decode(RoutineCheckIn.self, from: payload), into: &document.routineCheckIns)
+        case .workout:
+            var values = document.training
+            let changed = upsert(try decode(Workout.self, from: payload), into: &values)
+            if changed { document.workouts = values }
+            return changed
         default:
             var sessions = document.goalCycleSessions ?? []
             let changed = upsert(try decode(GoalCycleSession.self, from: payload), into: &sessions)
@@ -1252,6 +1282,11 @@ final class AppModel {
             return remove(id, from: &document.routines)
         case .checkIn:
             return remove(id, from: &document.routineCheckIns)
+        case .workout:
+            var values = document.training
+            let changed = remove(id, from: &values)
+            if changed { document.workouts = values }
+            return changed
         case .goalCycle:
             var sessions = document.goalCycleSessions ?? []
             let changed = remove(id, from: &sessions)
@@ -1387,8 +1422,22 @@ final class AppModel {
     }
 
     private func hostedChanges(previous: CalorieDocument, candidate: CalorieDocument, state: HostedJournalState) async throws -> [HostedJournalMutation] {
-        let before = try await canonicalHostedRecords(previous)
-        let after = try await canonicalHostedRecords(candidate)
+        // A set edit should not re-encode years of meals on the main actor.
+        var comparison = previous
+        comparison.workouts = candidate.workouts
+        comparison.syncState = candidate.syncState
+        let before: [String: HostedSnapshotRecord]
+        let after: [String: HostedSnapshotRecord]
+        if comparison == candidate, previous.workouts != candidate.workouts {
+            let prior = Dictionary(grouping: previous.training, by: \.id)
+            let updated = Dictionary(grouping: candidate.training, by: \.id)
+            let changed = Set(prior.keys).union(updated.keys).filter { prior[$0] != updated[$0] }
+            before = try await workoutRecords(changed.compactMap { prior[$0]?.first })
+            after = try await workoutRecords(changed.compactMap { updated[$0]?.first })
+        } else {
+            before = try await canonicalHostedRecords(previous)
+            after = try await canonicalHostedRecords(candidate)
+        }
         var changes: [HostedJournalMutation] = []
         for key in Set(before.keys).union(after.keys).sorted() {
             guard before[key]?.payload != after[key]?.payload, let identity = after[key] ?? before[key] else { continue }
@@ -1398,6 +1447,17 @@ final class AppModel {
             changes.append(HostedJournalMutation(kind: identity.kind, id: identity.id, payload: payload, expectedVersion: nil))
         }
         return changes
+    }
+
+    private func workoutRecords(_ workouts: [Workout]) async throws -> [String: HostedSnapshotRecord] {
+        var result: [String: HostedSnapshotRecord] = [:]
+        for workout in workouts {
+            let record = try await makeRecord(name: "workout-\(workout.id.uuidString.lowercased())",
+                                              entity: workout, recordType: "workout", includeBookkeeping: false)
+            let snapshot = try CalorieHostedWire.snapshot(record)
+            result[snapshot.key] = snapshot
+        }
+        return result
     }
 
     private func canonicalHostedRecords(_ source: CalorieDocument) async throws -> [String: HostedSnapshotRecord] {
@@ -1429,6 +1489,7 @@ final class AppModel {
     }
 
     private func applyHostedRecord(_ record: HostedJournalRecord, to next: inout CalorieDocument) throws {
+        if HostedHealth.handles(record.kind) { try HostedHealth.validate(record); return }
         let mirror = try validateHostedRecord(record)
         guard let kind = CalorieMirrorNaming.kind(of: mirror.name) else { throw HostedJournalError.invalidResponse }
         if let payload = mirror.payload {
@@ -2014,7 +2075,11 @@ final class AppModel {
         var next = document
         for (index, change) in page.changes.enumerated() {
             guard change.sequence == cursor + Int64(index) + 1 else { throw HostedJournalError.invalidResponse }
-            _ = try validateHostedRecord(change.record)
+            if !HostedHealth.handles(change.record.kind) {
+                _ = try validateHostedRecord(change.record)
+            } else {
+                try HostedHealth.validate(change.record)
+            }
             if (state.records[change.record.key]?.sequence ?? 0) < change.sequence {
                 state.records[change.record.key] = change
                 if state.phase == .active && !state.pendingKeys.contains(change.record.key) {
@@ -2058,6 +2123,7 @@ final class AppModel {
     /// not know from the exact authoritative base version. A previously sent
     /// request is immutable and never passes through this method again.
     private func preserveHostedBaseFields(_ mutation: HostedJournalMutation, state: HostedJournalState) async throws -> HostedJournalMutation {
+        if HostedHealth.handles(mutation.kind) { return mutation }
         guard let current = state.records[mutation.key]?.record, current.version == mutation.expectedVersion,
               current.payload != nil, let payload = mutation.payload else { return mutation }
         let desired = HostedJournalRecord(kind: mutation.kind, id: mutation.id, version: current.version,
@@ -2185,7 +2251,7 @@ enum CalorieMirrorError: Error {
 enum CalorieMirrorNaming {
     enum Kind: String {
         case food, foodEntry, waterEntry, weightEntry, routine, checkIn
-        case goalCycle, profile, cycleContext, theme, dailyNote
+        case workout, goalCycle, profile, cycleContext, theme, dailyNote
         var prefix: String {
             switch self {
             case .foodEntry: "entry"
@@ -2212,6 +2278,7 @@ enum CalorieMirrorNaming {
         case recordName.hasPrefix("weight-"): .weightEntry
         case recordName.hasPrefix("routine-"): .routine
         case recordName.hasPrefix("checkin-"): .checkIn
+        case recordName.hasPrefix("workout-"): .workout
         case recordName.hasPrefix("goalcycle-"): .goalCycle
         case recordName.hasPrefix("profile-"): .profile
         case recordName.hasPrefix("cyclecontext-"): .cycleContext
@@ -2239,4 +2306,22 @@ struct MirrorThemePayload: Codable {
 struct MirrorDailyNotePayload: Codable {
     var date: String
     var text: String
+}
+
+extension AppModel {
+    func enqueueHealth(_ mutation: HostedJournalMutation, epoch: String, revision: Int64?) async throws {
+        let generation = storeGeneration
+        await acquireLocalWrite()
+        defer { releaseLocalWrite() }
+        guard generation == storeGeneration, var state = hostedState, state.phase == .active,
+              state.epoch == epoch, !hostedBusy, !isReplacingStore, !hostedHasConflict,
+              state.consentRevision == revision, !state.pendingKeys.contains(mutation.key),
+              state.records[mutation.key]?.record.version == mutation.expectedVersion else { throw LabIssue.stale }
+        try state.enqueue([mutation])
+        var next = document
+        next.syncState = .pending
+        try await saveHosted(state, document: next)
+        syncRequestedAfterMutation = true
+        Task { await syncNow() }
+    }
 }

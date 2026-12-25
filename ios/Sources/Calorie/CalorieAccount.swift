@@ -8,11 +8,13 @@ import SwiftUI
 final class CalorieAccountAccess {
     enum State: Equatable {
         case checking
+        case waitingForUnlock
         case locked
         case authorized
     }
 
     private(set) var state = State.checking
+    private(set) var journalOwner: String?
     private(set) var message: String?
     private let credentials: any CalorieCredentialStoring
     private let credentialState: (String) async throws -> ASAuthorizationAppleIDProvider.CredentialState
@@ -38,6 +40,7 @@ final class CalorieAccountAccess {
                 state = .locked
                 return
             }
+            journalOwner = saved.user
             do {
                 let current = try await credentialState(saved.user)
                 guard revision == check else { return }
@@ -52,10 +55,19 @@ final class CalorieAccountAccess {
                 // A previously verified sign-in remains usable offline.
                 state = .authorized
             }
+        } catch CalorieCredentialError.temporarilyUnavailable {
+            state = .waitingForUnlock
         } catch {
             state = .locked
             message = "Couldn’t check your sign-in. Try continuing with Apple."
         }
+    }
+
+    func showSignInAfterUnlockFailure() {
+        guard state == .waitingForUnlock else { return }
+        revision = UUID()
+        state = .locked
+        message = "Unlock this device to continue with your existing account."
     }
 
     func complete(_ result: Result<ASAuthorization, any Error>) {
@@ -86,6 +98,7 @@ final class CalorieAccountAccess {
                 return
             }
             try credentials.save(.init(user: user, authorized: true))
+            journalOwner = user
             requiresNewSignIn = false
             state = .authorized
             message = nil
@@ -96,6 +109,7 @@ final class CalorieAccountAccess {
     }
 
     func revoke() {
+        journalOwner = nil
         requiresNewSignIn = true
         revision = UUID()
         state = .locked
@@ -109,6 +123,8 @@ final class CalorieAccountAccess {
         }
     }
 }
+
+enum CalorieCredentialError: Error { case temporarilyUnavailable }
 
 struct CalorieCredential: Codable, Equatable {
     let user: String
@@ -136,6 +152,9 @@ struct CalorieKeychain: CalorieCredentialStoring {
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
+        if status == errSecInteractionNotAllowed || status == errSecNotAvailable {
+            throw CalorieCredentialError.temporarilyUnavailable
+        }
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data else {
             throw KeychainError(status: status)

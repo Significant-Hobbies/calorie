@@ -75,12 +75,15 @@ struct RootView: View {
             NavigationStack { TodayView() }
                 .tabItem { Label("today", systemImage: "sun.max.fill").accessibilityLabel("Today") }
                 .tag(0)
-            NavigationStack { ProgressViewScreen() }
-                .tabItem { Label("progress", systemImage: "chart.line.uptrend.xyaxis").accessibilityLabel("Progress") }
-                .tag(1)
             NavigationStack { FoodsView() }
                 .tabItem { Label("foods", systemImage: "leaf.fill").accessibilityLabel("Foods") }
                 .tag(2)
+            NavigationStack { WorkoutView() }
+                .tabItem { Label(model.document.currentWorkout == nil ? "workout" : "resume", systemImage: "dumbbell.fill") }
+                .tag(4)
+            NavigationStack { ProgressViewScreen() }
+                .tabItem { Label("progress", systemImage: "chart.line.uptrend.xyaxis").accessibilityLabel("Progress") }
+                .tag(1)
             NavigationStack { YouView() }
                 .tabItem { Label("you", systemImage: "person.crop.circle.fill").accessibilityLabel("You") }
                 .tag(3)

@@ -137,15 +137,19 @@ function emptyTotal(date: string) {
     fatG: 0,
     waterMl: 0,
     recorded: false,
+    foodLogged: false,
+    waterLogged: false,
   };
 }
 function accumulate(total: ReturnType<typeof emptyTotal>, record: JournalRecord) {
   total.recorded = true;
   if (record.kind === 'waterEntry') {
+    total.waterLogged = true;
     total.waterMl += nativeSchemas.waterEntry.parse(record.data).millilitres;
     return;
   }
   const { nutrients } = nativeSchemas.foodEntry.parse(record.data);
+  total.foodLogged = true;
   total.calories += nutrients.calories;
   total.carbsG += nutrients.carbohydrates;
   total.proteinG += nutrients.protein;
@@ -164,7 +168,7 @@ function roundTotal(total: ReturnType<typeof emptyTotal>) {
 }
 
 /** History keeps one accumulator per returned day regardless of journal size. */
-export async function hostedNutritionHistory(
+export async function recordedNutritionHistory(
   context: Context,
   input: z.infer<typeof historyInput>
 ) {
@@ -189,5 +193,16 @@ export async function hostedNutritionHistory(
     total: days,
     nextOffset: input.offset + count < days ? input.offset + count : null,
     source: 'hosted-journal',
+  };
+}
+
+export async function hostedNutritionHistory(
+  context: Context,
+  input: z.infer<typeof historyInput>
+) {
+  const result = await recordedNutritionHistory(context, input);
+  return {
+    ...result,
+    items: result.items.map(({ foodLogged: _food, waterLogged: _water, ...total }) => total),
   };
 }
