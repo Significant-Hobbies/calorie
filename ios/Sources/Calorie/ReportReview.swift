@@ -97,8 +97,8 @@ struct ReportReview: View {
                 mapping(text)
             }
             Section("Report details") {
-                TextField("Patient", text: $report.patient)
-                TextField("Lab", text: $report.lab)
+                LabeledContent("Patient") { TextField("Name", text: $report.patient).multilineTextAlignment(.trailing) }
+                LabeledContent("Lab") { TextField("Lab name", text: $report.lab).multilineTextAlignment(.trailing) }
                 TextField("Accession (optional)", text: $report.accession)
                 DatePicker("Collected", selection: $report.collected, displayedComponents: report.timed ? [.date, .hourAndMinute] : .date)
                     .environment(\.timeZone, TimeZone(identifier: report.zone) ?? .current)
@@ -107,7 +107,7 @@ struct ReportReview: View {
                     Text("Multiple collection times. Each result keeps its source time.").font(.footnote)
                 }
                 Picker("Time zone", selection: $report.zone) {
-                    ForEach(TimeZone.knownTimeZoneIdentifiers, id: \.self) { Text($0).tag($0) }
+                    ForEach(Array(Set(TimeZone.knownTimeZoneIdentifiers + [report.zone])).sorted(), id: \.self) { Text($0).tag($0) }
                 }
             }
             Section {
@@ -134,6 +134,10 @@ struct ReportReview: View {
                 Text("Check each row against the original. Extraction may miss tests or repeat a summary. Add missing rows and swipe to remove duplicates.")
             }
             Section {
+                if !report.ready {
+                    Text("Enter the patient and lab, then verify each result and its unit. Mark unitless tests explicitly.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Toggle("I checked the patient, lab, date and every source page", isOn: $checked)
                 Button(report.confirmed ? "Confirm correction" : "Confirm results") {
                     if library.confirmed.contains(where: report.overlaps) || Set(report.rows.map(\.comparableKey)).count != report.rows.count {
@@ -165,7 +169,7 @@ struct ReportReview: View {
     }
 
     private func mapping(_ text: String) -> some View {
-        let fields = LabImport.csvFields(String(text.split(whereSeparator: \.isNewline).first ?? ""))
+        let fields = LabImport.csvRecords(text, headerOnly: true).first ?? []
         return Section("CSV · first row contains headings") {
             ForEach(0..<4, id: \.self) { index in
                 Picker(["Marker", "Result", "Unit", "Range"][index], selection: $report.columns[index]) {
@@ -201,10 +205,13 @@ private struct ReadingEditor: View {
             if let time = row.sourceCollection {
                 LabeledContent("Collected on source", value: time.formatted(date: .abbreviated, time: .shortened))
             }
-            TextField("Original test name", text: $row.label)
-            TextField("Result including < or >", text: $row.result)
-            TextField("Unit", text: $row.unit)
-            TextField("Reference interval", text: $row.range)
+            LabeledContent("Test") { TextField("Original name", text: $row.label).multilineTextAlignment(.trailing) }
+            LabeledContent("Result") { TextField("Include < or >", text: $row.result).multilineTextAlignment(.trailing) }
+            LabeledContent("Unit") { TextField("As printed", text: $row.unit).multilineTextAlignment(.trailing) }
+            if row.exact != nil && row.unit.isEmpty {
+                Toggle("No unit on source", isOn: Binding(get: { row.unitless == true }, set: { row.unitless = $0 }))
+            }
+            LabeledContent("Range") { TextField("Reference interval", text: $row.range).multilineTextAlignment(.trailing) }
             TextField("Specimen", text: $row.specimen)
             TextField("Method", text: $row.method)
             TextField("Lab flag", text: $row.flag)

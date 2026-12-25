@@ -46,6 +46,9 @@ final class HealthLibrary {
     func reload() async {
         do {
             reports = try await archive.list()
+            if await archive.unreadableCount > 0 {
+                error = "Some reports could not be read. Their files were kept. Other reports are still available."
+            }
             pins = try await archive.pinned()
         }
         catch { self.error = "Unlock your device and reopen Health to read saved reports." }
@@ -211,14 +214,16 @@ private struct MarkerHistory: View {
         let report: LabReport
         let row: LabReading
         var id: UUID { row.id }
+        var date: Date { row.sourceCollection ?? report.collected }
     }
 
     var body: some View {
         let points = library.confirmed.flatMap { report in
             report.rows.filter { $0.marker == marker }.map { Point(report: report, row: $0) }
         }
-        let comparable = points.filter { $0.row.comparableKey == points.first?.row.comparableKey && $0.report.person == points.first?.report.person }
-        let plotted = comparable.filter { $0.row.exact != nil }
+        let ordered = points.sorted { $0.date > $1.date }
+        let comparable = ordered.filter { $0.row.comparableKey == ordered.first?.row.comparableKey && $0.report.person == ordered.first?.report.person }
+        let plotted = comparable.filter { $0.row.exact != nil && !$0.row.unit.isEmpty }
         List {
             if let first = comparable.first {
                 Section {
@@ -229,17 +234,13 @@ private struct MarkerHistory: View {
                     }
                     if !first.row.range.isEmpty { Text("Lab range \(first.row.range)").foregroundStyle(.secondary) }
                     if plotted.count > 1 {
-                        Chart(plotted) { point in
-                            if let value = point.row.exact {
-                                PointMark(x: .value("Collected", point.report.collected), y: .value(point.row.unit, value))
-                            }
-                        }.chartXSelection(value: $selection).frame(height: 160)
-                            .onChange(of: selection) { _, date in
-                                guard let date else { return }
-                                editing = plotted.min { abs($0.report.collected.timeIntervalSince(date)) < abs($1.report.collected.timeIntervalSince(date)) }?.report
-                            }
+                        plot(plotted)
                     }
-                } header: { Text("Latest · \(first.report.dateLabel)") } footer: { Text("The plot uses exact results with matching units, specimen and method.") }
+                } header: { Text("Latest · \(first.report.dateLabel)") } footer: {
+                    if plotted.count > 1 {
+                        Text("Dots show comparable results. Vertical bars show the lab’s range at each visit when available.")
+                    }
+                }.listRowBackground(CaloriePalette.surface)
             }
             Section("Source reports") {
                 ForEach(points) { point in
@@ -251,9 +252,39 @@ private struct MarkerHistory: View {
                         }
                     }.buttonStyle(.plain)
                 }
+            }.listRowBackground(CaloriePalette.surface)
+        }.scrollContentBackground(.hidden).botanicalBackground()
+            .navigationTitle(marker)
+            .sheet(item: $editing, onDismiss: { selection = nil }) { ReportReview(library: library, report: $0) }
+    }
+
+    private func plot(_ points: [Point]) -> some View {
+        let dates = Array(Set(points.map(\.date))).sorted()
+        let labels = dates.count > 3 ? [dates[0], dates[dates.count - 1]] : dates
+        return Chart(points) { point in
+            if let interval = point.row.interval {
+                RuleMark(x: .value("Collected", point.date),
+                         yStart: .value("Low", interval.lowerBound), yEnd: .value("High", interval.upperBound))
+                    .lineStyle(StrokeStyle(lineWidth: 9, lineCap: .round))
+                    .foregroundStyle(CaloriePalette.moss.opacity(0.35))
             }
-        }.navigationTitle(marker)
-            .sheet(item: $editing) { ReportReview(library: library, report: $0) }
+            if let value = point.row.exact {
+                PointMark(x: .value("Collected", point.date), y: .value(point.row.unit, value))
+                    .symbolSize(80).foregroundStyle(CaloriePalette.mossStrong)
+            }
+        }
+        .chartXScale(range: .plotDimension(padding: 26))
+        .chartYAxis { AxisMarks(position: .leading) }
+        .chartXAxis {
+            AxisMarks(values: labels) {
+                AxisValueLabel(format: .dateTime.month(.abbreviated).year(.twoDigits), anchor: .top)
+            }
+        }
+        .chartXSelection(value: $selection).frame(height: 180)
+        .onChange(of: selection) { _, date in
+            guard let date else { return }
+            editing = points.min { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }?.report
+        }
     }
 }
 
@@ -266,8 +297,8 @@ private struct CompareVisits: View {
     var body: some View {
         NavigationStack {
             List {
-                visit("First", index: $left, excluding: right)
-                visit("Second", index: $right, excluding: left)
+                visit("First", index: $left, other: $right)
+                visit("Second", index: $right, other: $left)
                 if reports.indices.contains(left), reports.indices.contains(right) {
                     let a = reports[left].rows
                     let b = reports[right].rows
@@ -288,10 +319,11 @@ private struct CompareVisits: View {
                                     }.monospacedDigit()
                                 }
                             }
-                        }
+                        }.listRowBackground(CaloriePalette.surface)
                     }
                 }
             }
+            .scrollContentBackground(.hidden).botanicalBackground()
             .navigationTitle("Compare visits")
             .toolbar { Button("Done") { dismiss() } }
         }
@@ -302,11 +334,29 @@ private struct CompareVisits: View {
         return readings.isEmpty ? "No result" : readings.joined(separator: ", ")
     }
 
-    private func visit(_ name: String, index: Binding<Int>, excluding: Int) -> some View {
-        Picker(name, selection: index) {
-            ForEach(reports.indices.filter { $0 != excluding }, id: \.self) { i in
-                Text("\(reports[i].dateLabel) · \(reports[i].lab) \(reports[i].accession)").tag(i)
+    private func visit(_ name: String, index: Binding<Int>, other: Binding<Int>) -> some View {
+        Menu {
+            Picker(name, selection: Binding(get: { index.wrappedValue }, set: { value in
+                if other.wrappedValue == value { other.wrappedValue = index.wrappedValue }
+                index.wrappedValue = value
+            })) {
+                ForEach(reports.indices, id: \.self) { i in
+                    Text("\(reports[i].dateLabel) · \(reports[i].lab) \(reports[i].accession)").tag(i)
+                }
             }
-        }
+        } label: {
+            let report = reports[index.wrappedValue]
+            HStack {
+                Text(name).frame(width: 60, alignment: .leading)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(report.dateLabel).font(.headline)
+                    Text([report.lab, report.accession].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.up.chevron.down").foregroundStyle(CaloriePalette.mossStrong)
+            }
+            .padding(.vertical, 4)
+        }.listRowBackground(CaloriePalette.surface)
     }
 }

@@ -79,10 +79,10 @@ public struct Workout: Codable, Identifiable, Equatable, Sendable {
     }
 
     public mutating func finish(at date: Date = .now) {
-        guard active, count > 0, date >= started else { return }
+        guard active, count > 0 else { return }
         for index in exercises.indices { exercises[index].sets = exercises[index].logged }
         exercises.removeAll { $0.sets.isEmpty }
-        ended = date
+        ended = max(date, started)
         restUntil = nil
     }
 }

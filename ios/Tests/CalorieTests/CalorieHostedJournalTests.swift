@@ -341,6 +341,9 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertEqual(recovered.document.foodEntries, original.foodEntries)
         XCTAssertEqual(recovered.document.weightEntries, original.weightEntries)
         XCTAssertEqual(recovered.hosted?.outbox.map { $0.mutations.map(\.kind) }, [["workout"], ["workout"]])
+        var skewed = edit
+        skewed.finish(at: now.addingTimeInterval(-60))
+        XCTAssertEqual(skewed.ended, now)
         var done = edit
         done.finish(at: now.addingTimeInterval(300))
         let finished = await model.saveWorkout(done, replacing: edit)

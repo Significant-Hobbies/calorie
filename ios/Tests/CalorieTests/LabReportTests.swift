@@ -24,6 +24,33 @@ final class LabReportTests: XCTestCase {
         XCTAssertEqual(report.collected.ISO8601Format(), "2024-06-09T18:30:00Z")
     }
 
+    func testQuotedMultilineCSVAndVerifiedUnitlessResult() throws {
+        let csv = "marker,value,unit,range\r\n\"Index,\nsecond line\",2.5,,\"1-3\"\r\n"
+        var readings = LabImport.mapCSV(csv, columns: [0,1,2,3])
+        XCTAssertEqual(readings.count, 1)
+        readings[0].verified = true
+        XCTAssertFalse(readings[0].complete)
+        readings[0].unitless = true
+        XCTAssertTrue(readings[0].complete)
+        XCTAssertNil(readings[0].delta(from: readings[0]))
+        XCTAssertEqual(readings[0].interval, 1...3)
+    }
+
+    func testCorruptReportLeavesOtherDraftAvailable() async throws {
+        let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let archive = LabArchive(owner: "fixture", base: base)
+        let damaged = try await archive.stage(Data("name,value\nIndex,2".utf8), type: "csv")
+        let good = try await archive.save(LabReport())
+        let original = await archive.original(damaged)
+        let folder = try XCTUnwrap(original).deletingLastPathComponent()
+        try Data("invalid".utf8).write(to: folder.appending(path: "report.json"))
+        let remaining = try await archive.list()
+        XCTAssertEqual(remaining.map(\.id), [good.id])
+        let unreadable = await archive.unreadableCount
+        XCTAssertEqual(unreadable, 1)
+    }
+
     func testBoundsAliasAndDistinctTests() throws {
         let rows = LabImport.candidates([
             "Ferritin 57.2 ng/mL 20-250\nHbA1c 5.4 %\nLp(a) <12 mg/dL\nFree T4 1.1 ng/dL",

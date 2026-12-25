@@ -16,6 +16,7 @@ struct LabReading: Identifiable, Codable, Equatable, Sendable {
     var sourceReported: Date?
     var page = 1
     var verified = false
+    var unitless: Bool?
 
     var marker: String {
         let key = label.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
@@ -39,6 +40,12 @@ struct LabReading: Identifiable, Codable, Equatable, Sendable {
         return value
     }
 
+    var interval: ClosedRange<Double>? {
+        guard let pair = range.wholeMatch(of: #/^\s*(-?\d+(?:\.\d+)?)\s*[-–]\s*(-?\d+(?:\.\d+)?)\s*$/#),
+              let low = Double(pair.1), let high = Double(pair.2), low.isFinite, high.isFinite, low < high else { return nil }
+        return low...high
+    }
+
     func delta(from previous: Self) -> Double? {
         guard comparableKey == previous.comparableKey, !unit.isEmpty,
               let a = exact, let b = previous.exact else { return nil }
@@ -47,7 +54,7 @@ struct LabReading: Identifiable, Codable, Equatable, Sendable {
 
     var complete: Bool {
         verified && !marker.isEmpty && !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            (exact == nil || !unit.isEmpty) && page > 0
+            (exact == nil || !unit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || unitless == true) && page > 0
     }
 }
 
@@ -108,7 +115,8 @@ struct LabReport: Identifiable, Codable, Equatable, Sendable {
 }
 
 enum LabImport {
-    static func csvFields(_ line: String) -> [String] {
+    static func csvRecords(_ line: String, headerOnly: Bool = false) -> [[String]] {
+        var rows: [[String]] = []
         var values: [String] = []
         var field = ""
         var quoted = false
@@ -119,17 +127,22 @@ enum LabImport {
             if character == "\"" {
                 if quoted && current == "\"" { field.append("\""); current = chars.next() }
                 else { quoted.toggle() }
+            } else if character.isNewline && !quoted {
+                if !values.isEmpty || !field.isEmpty { rows.append(values + [field]) }
+                if headerOnly && !rows.isEmpty { return rows }
+                values = []
+                field = ""
             } else if character == "," && !quoted {
                 values.append(field)
                 field = ""
             } else { field.append(character) }
         }
-        return values + [field]
+        if !values.isEmpty || !field.isEmpty { rows.append(values + [field]) }
+        return rows
     }
 
     static func mapCSV(_ text: String, columns: [Int]) -> [LabReading] {
-        text.split(whereSeparator: \.isNewline).dropFirst().map { line in
-            let fields = csvFields(String(line))
+        csvRecords(text).dropFirst().map { fields in
             func value(_ i: Int) -> String { fields.indices.contains(columns[i]) ? fields[columns[i]] : "" }
             return LabReading(label: value(0), result: value(1), unit: value(2), range: value(3))
         }
@@ -178,7 +191,7 @@ enum LabImport {
         draft.sourceType = type
         if type == "csv" {
             guard let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
-            let count = csvFields(String(text.split(whereSeparator: \.isNewline).first ?? "")).count
+            let count = csvRecords(text, headerOnly: true).first?.count ?? 0
             draft.columns = draft.columns.map { $0 < count ? $0 : -1 }
             draft.pages = [text]
             draft.rows = mapCSV(text, columns: draft.columns)
@@ -281,19 +294,32 @@ actor LabArchive {
         return values
     }
 
+    private(set) var unreadableCount = 0
+
     func list() throws -> [LabReport] {
+        unreadableCount = 0
         try prepare()
         return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
             .compactMap { url -> LabReport? in
-                guard let id = UUID(uuidString: url.lastPathComponent), FileManager.default.fileExists(atPath: file(id).path) else { return nil }
-                let report = try JSONDecoder().decode(LabReport.self, from: Data(contentsOf: file(id)))
-                guard report.id == id else { throw CocoaError(.fileReadCorruptFile) }
-                return report
+                guard let id = UUID(uuidString: url.lastPathComponent) else { return nil }
+                do {
+                    let data = try Data(contentsOf: file(id))
+                    let report = try JSONDecoder().decode(LabReport.self, from: data)
+                    guard report.id == id, report.columns.count == 4,
+                          Set(report.rows.map(\.id)).count == report.rows.count,
+                          !report.confirmed || report.ready else { throw CocoaError(.fileReadCorruptFile) }
+                    return report
+                } catch CocoaError.fileReadNoPermission {
+                    throw CocoaError(.fileReadNoPermission)
+                } catch {
+                    unreadableCount += 1
+                    return nil
+                }
             }.sorted { $0.collected > $1.collected }
     }
 
     func original(_ report: LabReport) -> URL? {
-        guard let type = report.sourceType, ["pdf","csv","jpg","png","heic"].contains(type) else { return nil }
+        guard let type = report.sourceType, ["pdf","csv","jpg","png","heic","heif","tiff","gif","webp","bmp","avif"].contains(type) else { return nil }
         return folder(report.id).appending(path: "original." + type)
     }
 
