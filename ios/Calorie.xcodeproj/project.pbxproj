@@ -50,6 +50,7 @@
 		C033ABFD21F1BC5106E47070 /* CalorieHostedJournalControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0165224517C1C1D1C15A6FA4 /* CalorieHostedJournalControls.swift */; };
 		CC4850DC9CA747DA12428EB3 /* LiveWorkout.swift in Sources */ = {isa = PBXBuildFile; fileRef = 294AC6B460904DAB30B3649D /* LiveWorkout.swift */; };
 		CD290DA88371D1716A315BB5 /* LabReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = E65F3761FCDD7187FD1A4DF2 /* LabReport.swift */; };
+		D9C7A7BFED8ECB517D9DE216 /* ScreenReview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8E8718A896018724B320939 /* ScreenReview.swift */; };
 		D9F7BE62B5707CB3C85967E6 /* LocalInteractionMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36FAD4FF5010F06DAC2749AA /* LocalInteractionMetrics.swift */; };
 		E11C6E4A07D6D30510860D3D /* CalorieHostedJournal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EBB9C0250E25F5C5E03B058 /* CalorieHostedJournal.swift */; };
 		E1AF2F2A2F4DF673FCFF829D /* CalorieMCPExecutionControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50EB63254A8EA75951383479 /* CalorieMCPExecutionControls.swift */; };
@@ -157,6 +158,7 @@
 		B02FB98A0C748A0D823CFF0E /* CalorieUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalorieUITests.swift; sourceTree = "<group>"; };
 		B2A77FA6E63313F1DF330D08 /* CalorieLocalSaveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalorieLocalSaveTests.swift; sourceTree = "<group>"; };
 		B47982A50ECC9D6A2BDE4A3B /* WorkoutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkoutView.swift; sourceTree = "<group>"; };
+		B8E8718A896018724B320939 /* ScreenReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenReview.swift; sourceTree = "<group>"; };
 		BB8AC23F88B95C56898E9611 /* Calorie.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Calorie.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		CDAB9670D67404EBC831DA72 /* CalorieMCPExecutorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalorieMCPExecutorTests.swift; sourceTree = "<group>"; };
 		D7769B927BCD81C6658C6422 /* HealthView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HealthView.swift; sourceTree = "<group>"; };
@@ -235,6 +237,7 @@
 				82843A6E095B0D695BE975A9 /* QuickLogView.swift */,
 				A9421FA25497DF159D04C859 /* ReportReview.swift */,
 				2536F3912B308A351D1EC58A /* RootView.swift */,
+				B8E8718A896018724B320939 /* ScreenReview.swift */,
 				3523182BBBDD1E71250C273B /* SecondaryViews.swift */,
 				7E37CD42D2D735AEC0AD67FA /* TodayView.swift */,
 				B47982A50ECC9D6A2BDE4A3B /* WorkoutView.swift */,
@@ -562,6 +565,7 @@
 				8A4FF16B70883E3694F2D8F0 /* QuickLogView.swift in Sources */,
 				294D443F4DDCCE0ADB779A72 /* ReportReview.swift in Sources */,
 				54C2F07D0E083738B1A1151E /* RootView.swift in Sources */,
+				D9C7A7BFED8ECB517D9DE216 /* ScreenReview.swift in Sources */,
 				114FDFB6F9694B144FBA79C7 /* SecondaryViews.swift in Sources */,
 				38F5C42E9B74740668D007AD /* TodayView.swift in Sources */,
 				E6EA3E3B3FACF7FD3D166EF0 /* WorkoutView.swift in Sources */,
