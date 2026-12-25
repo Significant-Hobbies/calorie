@@ -72,6 +72,7 @@ struct LabReport: Identifiable, Codable, Equatable, Sendable {
     var sourceType: String?
     var pages: [String] = []
     var rows: [LabReading] = []
+    var shared: Bool?
     var columns = [0, 1, 2, 3]
 
     var person: String { patient.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -79,7 +80,7 @@ struct LabReport: Identifiable, Codable, Equatable, Sendable {
     var ready: Bool {
         !patient.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             !lab.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            !rows.isEmpty && rows.allSatisfy { $0.complete && $0.page <= max(1, pages.count) }
+            !rows.isEmpty && rows.allSatisfy { $0.complete && (shared == true || $0.page <= max(1, pages.count)) }
     }
 
     var dateLabel: String {
@@ -382,3 +383,65 @@ actor LabArchive {
 }
 
 enum LabIssue: Error { case duplicate, stale, incomplete }
+
+// Only structured, explicitly shared results enter the hosted journal.
+// Local files, extracted page text and unconfirmed rows never cross this boundary.
+struct HealthAccess: Codable, Equatable {
+    static let key = "00000000-0000-4000-8000-000000000099"
+    var recordType = "healthAccess"
+    var id = HealthAccess.key
+    var consentRevision: Int64
+    var reports = false
+    var workouts = false
+}
+
+struct SharedLab: Codable {
+    var recordType = "labReport"
+    var id: UUID
+    var patient: String
+    var lab: String
+    var accession: String
+    var collected: Date
+    var timed: Bool
+    var zone: String
+    var sourceHash: String?
+    var rows: [LabReading]
+
+    init(_ report: LabReport) throws {
+        guard report.confirmed, report.ready, report.rows.count <= 500,
+              Set(report.rows.map(\.id)).count == report.rows.count else { throw LabIssue.incomplete }
+        id = report.id
+        patient = report.patient
+        lab = report.lab
+        accession = report.accession
+        collected = report.collected
+        timed = report.timed
+        zone = report.zone
+        sourceHash = report.sourceHash
+        rows = report.rows
+        try validate()
+    }
+
+    func validate() throws {
+        let fields = [patient, lab, accession] + rows.flatMap {
+            [$0.label, $0.result, $0.unit, $0.range, $0.specimen, $0.method, $0.flag]
+        }
+        guard fields.allSatisfy({ $0.utf16.count <= 200 }),
+              rows.allSatisfy({ $0.complete && $0.page <= 10000 }),
+              recordType == "labReport", !rows.isEmpty, Set(rows.map(\.id)).count == rows.count else {
+            throw LabIssue.incomplete
+        }
+    }
+
+    func report(version: Int, original: LabReport?) -> LabReport {
+        var result = LabReport(id: id, version: version, patient: patient, lab: lab, accession: accession,
+                               collected: collected, timed: timed, zone: zone, confirmed: true,
+                               sourceHash: sourceHash, rows: rows)
+        result.shared = true
+        if let sourceHash, original?.sourceHash == sourceHash {
+            result.sourceType = original?.sourceType
+            result.pages = original?.pages ?? []
+        }
+        return result
+    }
+}

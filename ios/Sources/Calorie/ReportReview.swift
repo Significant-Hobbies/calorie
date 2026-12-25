@@ -12,6 +12,7 @@ struct ReportReview: View {
     @State private var deleting = false
     @State private var warning = false
     @State private var failed = false
+    @State private var sharing = false
     @State private var saving = false
     @State private var remap = false
     @State private var showSource = true
@@ -138,7 +139,7 @@ struct ReportReview: View {
                     Text("Enter the patient and lab, then verify each result and its unit. Mark unitless tests explicitly.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                Toggle("I checked the patient, lab, date and every source page", isOn: $checked)
+                Toggle("I checked the patient, lab, date and results", isOn: $checked)
                 Button(report.confirmed ? "Confirm correction" : "Confirm results") {
                     if library.confirmed.contains(where: report.overlaps) || Set(report.rows.map(\.comparableKey)).count != report.rows.count {
                         warning = true
@@ -154,12 +155,32 @@ struct ReportReview: View {
                     ShareLink(item: LabJSON(report: saved), preview: SharePreview("Results.json")) { Text("Export JSON") }
                 }
             }
+            if let saved = library.confirmed.first(where: { $0.id == report.id }),
+               saved.shared != true, let hosted = HostedHealth(library.model?.hostedState) {
+                Button("Sync confirmed results") { sharing = true }
+                    .disabled(saving || saved != report || !hosted.pending.isEmpty)
+                    .confirmationDialog("Sync patient, lab, dates and verified results to your hosted journal? Connected AI apps can access them when allowed. The original stays here.", isPresented: $sharing, titleVisibility: .visible) {
+                        Button("Sync results") {
+                            saving = true
+                            Task {
+                                defer { saving = false }
+                                do { try await library.send(saved); dismiss() }
+                                catch { failed = true }
+                            }
+                        }
+                    }
+            }
             if report.version > 0 {
                 Button("Delete report", role: .destructive) { deleting = true }
-                    .confirmationDialog("Delete this report, original and all linked results?", isPresented: $deleting, titleVisibility: .visible) {
+                    .confirmationDialog(report.shared == true ? "Delete shared results across devices? Any private original remains on its device." : "Delete this report, original and all linked results?", isPresented: $deleting, titleVisibility: .visible) {
                         Button("Delete permanently", role: .destructive) {
                             Task {
-                                do { try await library.archive.delete(report); await library.reload(); dismiss() }
+                                do {
+                                    if report.shared == true { try await library.send(report, delete: true) }
+                                    else { try await library.archive.delete(report) }
+                                    await library.reload()
+                                    dismiss()
+                                }
                                 catch { failed = true }
                             }
                         }
@@ -191,7 +212,12 @@ struct ReportReview: View {
         copy.confirmed = confirm
         Task {
             defer { saving = false }
-            do { _ = try await library.archive.save(copy); await library.reload(); dismiss() }
+            do {
+                if copy.shared == true { try await library.send(copy) }
+                else { _ = try await library.archive.save(copy) }
+                await library.reload()
+                dismiss()
+            }
             catch { failed = true }
         }
     }

@@ -287,6 +287,49 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertEqual(journal.totals(on: date), original.totals(on: date))
     }
 
+    func testSharedLabsSurviveLostReceiptAndStayOutOfFoodAndOriginals() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (first, client, store) = try await settledHostedFixture(directory: root)
+        let before = try XCTUnwrap(HostedHealth(first.hostedState))
+        let secondStore = CalorieStore(fileURL: root.appending(path: "replica/journal.json"))
+        try await secondStore.saveEnvelope(store.loadEnvelope())
+        let second = model(store: secondStore, source: HostedSourceFixture(marker: true), client: client, mirror: HostedMirrorFixture())
+        await second.load()
+        var report = LabReport(patient: "Example", lab: "Test", confirmed: true, pages: ["PRIVATE TEXT", "page two"])
+        report.rows = [LabReading(label: "Lp(a)", result: "<12", unit: "mg/dL", page: 2, verified: true)]
+        let id = report.id.uuidString.lowercased()
+        let update = try before.mutation(kind: "labReport", id: id, data: SharedLab(report))
+        XCTAssertFalse(try XCTUnwrap(update.payload).contains("PRIVATE TEXT"))
+        first.setMCPRenewalForegroundActive(false)
+        try await first.enqueueHealth(update, epoch: before.epoch, revision: before.revision)
+        let pending = try await store.loadEnvelope()
+        XCTAssertEqual(pending.hosted?.outbox.first?.mutations.first, update)
+        first.setMCPRenewalForegroundActive(true)
+        await first.syncNow()
+        await first.syncNow()
+        await first.syncNow()
+        await second.syncNow()
+        let received = try XCTUnwrap(HostedHealth(second.hostedState))
+        let saved = try XCTUnwrap(received.merged([]).first)
+        XCTAssertTrue(saved.ready)
+        XCTAssertEqual(saved.rows, report.rows)
+        XCTAssertTrue(saved.pages.isEmpty)
+        XCTAssertEqual(try received.merged([report]).count, 1)
+        XCTAssertEqual(second.document.foodEntries, first.document.foodEntries)
+        do {
+            try await second.enqueueHealth(update, epoch: before.epoch, revision: before.revision)
+            XCTFail("Stale edit accepted")
+        } catch LabIssue.stale {}
+        let deletion = try received.mutation(kind: "labReport", id: id, data: Optional<SharedLab>.none)
+        try await second.enqueueHealth(deletion, epoch: received.epoch, revision: received.revision)
+        await second.syncNow()
+        while second.isSyncing { await Task.yield() }
+        await first.syncNow()
+        let deleted = try XCTUnwrap(HostedHealth(first.hostedState))
+        XCTAssertTrue(try deleted.merged([report]).isEmpty)
+    }
+
     func testHostedWorkoutRetryAndSecondReplicaDeletion() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

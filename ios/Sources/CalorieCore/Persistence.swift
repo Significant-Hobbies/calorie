@@ -45,6 +45,13 @@ public actor CalorieStore {
         if envelope.hosted == nil {
             try write(Self.encoder.encode(envelope.document))
         } else {
+            var directory = fileURL.deletingLastPathComponent()
+            if directory.lastPathComponent == "Calorie" {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                var values = URLResourceValues()
+                values.isExcludedFromBackup = true
+                try directory.setResourceValues(values)
+            }
             try write(Self.encoder.encode(envelope))
         }
     }

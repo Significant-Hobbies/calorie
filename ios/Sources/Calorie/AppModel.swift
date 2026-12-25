@@ -1489,6 +1489,7 @@ final class AppModel {
     }
 
     private func applyHostedRecord(_ record: HostedJournalRecord, to next: inout CalorieDocument) throws {
+        if HostedHealth.handles(record.kind) { try HostedHealth.validate(record); return }
         let mirror = try validateHostedRecord(record)
         guard let kind = CalorieMirrorNaming.kind(of: mirror.name) else { throw HostedJournalError.invalidResponse }
         if let payload = mirror.payload {
@@ -2074,7 +2075,11 @@ final class AppModel {
         var next = document
         for (index, change) in page.changes.enumerated() {
             guard change.sequence == cursor + Int64(index) + 1 else { throw HostedJournalError.invalidResponse }
-            _ = try validateHostedRecord(change.record)
+            if !HostedHealth.handles(change.record.kind) {
+                _ = try validateHostedRecord(change.record)
+            } else {
+                try HostedHealth.validate(change.record)
+            }
             if (state.records[change.record.key]?.sequence ?? 0) < change.sequence {
                 state.records[change.record.key] = change
                 if state.phase == .active && !state.pendingKeys.contains(change.record.key) {
@@ -2118,6 +2123,7 @@ final class AppModel {
     /// not know from the exact authoritative base version. A previously sent
     /// request is immutable and never passes through this method again.
     private func preserveHostedBaseFields(_ mutation: HostedJournalMutation, state: HostedJournalState) async throws -> HostedJournalMutation {
+        if HostedHealth.handles(mutation.kind) { return mutation }
         guard let current = state.records[mutation.key]?.record, current.version == mutation.expectedVersion,
               current.payload != nil, let payload = mutation.payload else { return mutation }
         let desired = HostedJournalRecord(kind: mutation.kind, id: mutation.id, version: current.version,
@@ -2300,4 +2306,22 @@ struct MirrorThemePayload: Codable {
 struct MirrorDailyNotePayload: Codable {
     var date: String
     var text: String
+}
+
+extension AppModel {
+    func enqueueHealth(_ mutation: HostedJournalMutation, epoch: String, revision: Int64?) async throws {
+        let generation = storeGeneration
+        await acquireLocalWrite()
+        defer { releaseLocalWrite() }
+        guard generation == storeGeneration, var state = hostedState, state.phase == .active,
+              state.epoch == epoch, !hostedBusy, !isReplacingStore, !hostedHasConflict,
+              state.consentRevision == revision, !state.pendingKeys.contains(mutation.key),
+              state.records[mutation.key]?.record.version == mutation.expectedVersion else { throw LabIssue.stale }
+        try state.enqueue([mutation])
+        var next = document
+        next.syncState = .pending
+        try await saveHosted(state, document: next)
+        syncRequestedAfterMutation = true
+        Task { await syncNow() }
+    }
 }

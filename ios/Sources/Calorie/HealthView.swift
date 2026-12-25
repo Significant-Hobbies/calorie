@@ -7,7 +7,29 @@ import PDFKit
 @MainActor @Observable
 final class HealthLibrary {
     let archive: LabArchive
+    private var local: [LabReport] = []
     var reports: [LabReport] = []
+    var retained: [LabReport] = []
+    weak var model: AppModel?
+
+    func refreshShared() {
+        do {
+            let hosted = HostedHealth(model?.hostedState)
+            reports = try hosted?.merged(local) ?? local
+            let visible = Set(reports.map(\.id))
+            retained = local.filter { !visible.contains($0.id) }
+        } catch { self.error = "Couldn’t read shared results. Sync again before editing." }
+    }
+
+    func send(_ report: LabReport, delete: Bool = false) async throws {
+        guard let model, let hosted = HostedHealth(model.hostedState) else { throw LabIssue.stale }
+        let id = report.id.uuidString.lowercased()
+        let existing = hosted.records["labReport:" + id]
+        guard report.shared == true ? existing?.sequence == Int64(report.version) : existing == nil else { throw LabIssue.stale }
+        let data = delete ? nil : try SharedLab(report)
+        let change = try hosted.mutation(kind: "labReport", id: id, data: data)
+        try await model.enqueueHealth(change, epoch: hosted.epoch, revision: hosted.revision)
+    }
     var error: String?
     var importing = false
     var pins = Set<String>()
@@ -45,7 +67,8 @@ final class HealthLibrary {
 
     func reload() async {
         do {
-            reports = try await archive.list()
+            local = try await archive.list()
+            refreshShared()
             if await archive.unreadableCount > 0 {
                 error = "Some reports could not be read. Their files were kept. Other reports are still available."
             }
@@ -85,6 +108,7 @@ final class HealthLibrary {
 }
 
 struct HealthView: View {
+    @Environment(AppModel.self) private var model
     @State private var library: HealthLibrary
     @State private var picking = false
     @State private var pickingPhotos = false
@@ -117,9 +141,12 @@ struct HealthView: View {
                     Button("Compare visits", systemImage: "rectangle.split.2x1") { comparing = true }
                 }
             } footer: {
-                Text("Reports stay on this device. Only results you confirm appear in trends.")
+                Text("Originals stay on this device. Choose individual reports to sync after confirming the results.")
             }
             .listRowBackground(CaloriePalette.surface)
+            if let hosted = HostedHealth(model.hostedState) {
+                HealthPermissions(hosted: hosted, library: library)
+            }
             let drafts = library.reports.filter { !$0.confirmed }
             if !drafts.isEmpty {
                 Section("Review drafts") {
@@ -141,17 +168,31 @@ struct HealthView: View {
                 Section("Reports") {
                     ForEach(library.confirmed) { report in
                         Button { editing = report } label: {
-                            TrainingRow(title: report.lab, subtitle: report.dateLabel)
+                            TrainingRow(title: report.lab, subtitle: report.dateLabel + (report.shared == true ? " · Synced report" : ""))
                         }.buttonStyle(.plain)
                     }
                 }.listRowBackground(CaloriePalette.surface)
+            }
+            if !library.retained.isEmpty {
+                Section("Local copies of deleted reports") {
+                    ForEach(library.retained) { report in
+                        Button(report.lab) { editing = report }
+                    }
+                }
             }
         }
         .scrollContentBackground(.hidden)
         .botanicalBackground()
         .searchable(text: $query, prompt: "Search markers")
         .navigationTitle("Health")
+        .onChange(of: model.hostedState?.cursor) { library.refreshShared() }
+        .onChange(of: model.hostedPendingCount) { library.refreshShared() }
+        .onChange(of: model.hostedState?.phase) { library.refreshShared() }
         .task {
+            library.model = model
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--hosted-journal-demo") { await model.load() }
+            #endif
             await library.reload()
             #if DEBUG
                 if owner == "synthetic-health-demo" { await library.preview() }
@@ -358,5 +399,45 @@ private struct CompareVisits: View {
             }
             .padding(.vertical, 4)
         }.listRowBackground(CaloriePalette.surface)
+    }
+}
+
+private struct HealthPermissions: View {
+    let hosted: HostedHealth
+    let library: HealthLibrary
+    @State private var expanded = false
+    @State private var saving = false
+
+    var body: some View {
+        Section {
+            DisclosureGroup("AI access", isExpanded: $expanded) {
+                if hosted.enabled {
+                    permission("Shared lab results", \.reports)
+                    permission("Workouts & routines", \.workouts)
+                    Text("Connected AI apps can read and change enabled records after your confirmation of writes. Turning access off takes effect after sync. Hosted copies remain until deleted.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Text("Enable hosted MCP in You before granting access here.").font(.footnote)
+                }
+            }
+            if !hosted.pending.isEmpty {
+                Button("Changes pending · Sync now") { Task { await library.model?.syncNow() } }
+            }
+        }.listRowBackground(CaloriePalette.surface)
+    }
+
+    private func permission(_ title: String, _ key: WritableKeyPath<HealthAccess, Bool>) -> some View {
+        Toggle(title, isOn: Binding(get: { hosted.access[keyPath: key] }, set: { enabled in
+            var access = hosted.access
+            access[keyPath: key] = enabled
+            saving = true
+            Task {
+                defer { saving = false }
+                do {
+                    let mutation = try hosted.mutation(kind: access.recordType, id: access.id, data: access)
+                    try await library.model?.enqueueHealth(mutation, epoch: hosted.epoch, revision: hosted.revision)
+                } catch { library.error = "Access was not changed. Refresh your journal and try again." }
+            }
+        })).disabled(saving || hosted.pending.contains("healthAccess:" + HealthAccess.key))
     }
 }
