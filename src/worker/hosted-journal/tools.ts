@@ -1,3 +1,5 @@
+import * as health from './health';
+import { healthInputs } from './health-input';
 import type { z } from 'zod';
 import {
   describeJournalSchema,
@@ -199,7 +201,10 @@ function writeTool<T>(
       const input = schema.parse(request.args);
       return store.mutate(
         principal,
-        (owner) => requireMcp(owner, request, true),
+        async (owner) => {
+          requireMcp(owner, request, true);
+          await health.authorizeHealth({ store, owner }, request.tool);
+        },
         `mcp:${request.tool}:${key(input)}`,
         input,
         (owner) => plan({ store, owner }, input)
@@ -212,6 +217,23 @@ function keyOf(input: z.infer<typeof recordKey>) {
   return `${input.kind}:${journalName(input.kind, input.id).id}`;
 }
 const tools = {
+  list_workouts: readTool(healthInputs.list_workouts, health.workouts),
+  get_workout: readTool(healthInputs.get_workout, health.getWorkout),
+  save_workout: writeTool(healthInputs.save_workout, (i) => i.requestId, health.saveWorkout),
+  delete_workout: writeTool(healthInputs.delete_workout, (i) => i.requestId, health.deleteWorkout),
+  list_reports: readTool(healthInputs.list_reports, health.visits),
+  get_report: readTool(healthInputs.get_report, health.getReport),
+  list_markers: readTool(healthInputs.list_markers, health.markers),
+  get_history: readTool(healthInputs.get_history, health.history),
+  compare_reports: readTool(healthInputs.compare_reports, health.compare),
+  stage_report_import: readTool(healthInputs.stage_report_import, health.stage),
+  confirm_report_import: writeTool(
+    healthInputs.confirm_report_import,
+    (i) => i.requestId,
+    health.confirm
+  ),
+  delete_report: writeTool(healthInputs.delete_report, (i) => i.requestId, health.deleteReport),
+
   get_journal_record: readTool(recordKey, getRecord),
   list_journal_records: readTool(recordList, listRecords),
   get_journal_record_schema: readTool(schemaRequest, (_context, input) =>
@@ -253,6 +275,7 @@ export class HostedJournalTools {
       return { state: 'applied' as const, data: await tool.run(this.store, principal, request) };
     const owner = await this.store.authority(principal);
     requireMcp(owner, request, false);
+    await health.authorizeHealth({ store: this.store, owner }, request.tool);
     const data = await tool.run({ store: this.store, owner }, request.args);
     if (byteLength(JSON.stringify(data)) > MAX_TOOL_RESPONSE_BYTES)
       throw new HostedJournalError(

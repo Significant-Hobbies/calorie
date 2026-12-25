@@ -1,3 +1,4 @@
+import { isExtended } from './contract';
 import { MAX_RECORDS } from 'significant-hobbies-hub/hosted-journal';
 import type { JournalRecord, RecordKind } from '../icloud-records';
 import { HostedJournalError, type HostedRecord } from './contract';
@@ -6,7 +7,7 @@ import { type HostedStore, newRecord, type Owner } from './store';
 export type Context = { store: HostedStore; owner: Owner };
 
 export function asJournal(record: HostedRecord): JournalRecord {
-  if (record.kind === 'workout')
+  if (isExtended(record.kind))
     throw new HostedJournalError('invalid_record', 'Native-only record.');
   return {
     kind: record.kind,
