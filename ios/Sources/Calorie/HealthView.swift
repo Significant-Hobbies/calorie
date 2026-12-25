@@ -141,7 +141,7 @@ struct HealthView: View {
                     Button("Compare visits", systemImage: "rectangle.split.2x1") { comparing = true }
                 }
             } footer: {
-                Text("Originals stay on this device. Choose individual reports to sync after confirming the results.")
+                Text("Originals stay on this device. Choose which confirmed results to sync.")
             }
             .listRowBackground(CaloriePalette.surface)
             if let hosted = HostedHealth(model.hostedState) {
@@ -211,7 +211,7 @@ struct HealthView: View {
             guard !items.isEmpty else { return }
             Task { await library.importResults([], photos: items); photos = [] }
         }
-        .alert("Report import", isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
+        .alert("Health", isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
             Button("OK") { library.error = nil }
         } message: { Text(library.error ?? "") }
     }
@@ -414,13 +414,17 @@ private struct HealthPermissions: View {
                 if hosted.enabled {
                     permission("Shared lab results", \.reports)
                     permission("Workouts & routines", \.workouts)
-                    Text("Connected AI apps can read and change enabled records after your confirmation of writes. Turning access off takes effect after sync. Hosted copies remain until deleted.")
+                    Text("Connected AI apps can read enabled records and ask you to confirm changes. Access changes take effect after sync. Hosted copies remain until deleted.")
                         .font(.footnote).foregroundStyle(.secondary)
                 } else {
                     Text("Enable hosted MCP in You before granting access here.").font(.footnote)
                 }
             }
             if !hosted.pending.isEmpty {
+                if hosted.pending.contains("healthAccess:" + HealthAccess.key) {
+                    Text("Access change pending. Previous permissions still apply until sync finishes.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 Button("Changes pending · Sync now") { Task { await library.model?.syncNow() } }
             }
         }.listRowBackground(CaloriePalette.surface)

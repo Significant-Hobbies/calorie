@@ -1202,6 +1202,20 @@ describe('isolated hosted journal SQL authority', () => {
     expect(unwrap(await call('list_events', dates))).toMatchObject({
       items: expect.arrayContaining([expect.objectContaining({ name: 'Pull' })]),
     });
+    unwrap(
+      await call('create_journal_record', {
+        kind: 'waterEntry',
+        id: crypto.randomUUID(),
+        data: { timestamp: '2026-10-31T05:30:00Z', millilitres: 150 },
+        confirm: true,
+      })
+    );
+    expect(unwrap(await call('get_daily_metrics', dates))).toMatchObject({
+      items: [
+        { nutrition: null, waterMl: 150 },
+        { nutrition: { proteinG: 4 }, waterMl: 200 },
+      ],
+    });
     await grant(false, granted.records[0].version);
     expect(await call('list_markers', {})).toMatchObject({ ok: false });
     expect(await call('confirm_report_import', confirmed)).toMatchObject({ ok: false });

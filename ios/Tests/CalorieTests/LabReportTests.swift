@@ -36,6 +36,14 @@ final class LabReportTests: XCTestCase {
         XCTAssertEqual(readings[0].interval, 1...3)
     }
 
+    func testBoundRequiresExplicitUnitBeforeSharing() throws {
+        var report = LabReport(patient: "Example", lab: "Example", confirmed: true,
+                               rows: [LabReading(label: "Index", result: "<3", verified: true)])
+        XCTAssertThrowsError(try SharedLab(report))
+        report.rows[0].unitless = true
+        XCTAssertEqual(try SharedLab(report).rows.first?.result, "<3")
+    }
+
     func testCorruptReportLeavesOtherDraftAvailable() async throws {
         let base = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: base) }

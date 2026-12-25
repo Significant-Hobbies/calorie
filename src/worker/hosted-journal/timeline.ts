@@ -2,7 +2,7 @@ import type { z } from 'zod';
 import { dateKeyFormatter } from '../http';
 import { historyDays, type historyInput } from '../icloud-nutrition';
 import { scanRecords, type Context } from './records';
-import { hostedNutritionHistory } from './summaries';
+import { recordedNutritionHistory } from './summaries';
 import { nativeSchemas } from './contract';
 import { scan } from './health';
 
@@ -58,19 +58,22 @@ export async function listEvents(c: Context, i: Range) {
   };
 }
 export async function dailyMetrics(c: Context, i: Range) {
-  const nutrition = await hostedNutritionHistory(c, i);
+  const nutrition = await recordedNutritionHistory(c, i);
   const timeline = await events(c, i);
   return {
     ...nutrition,
     sequence: c.owner.sequence,
-    items: nutrition.items.map(({ date, recorded, ...totals }) => {
-      const logged = timeline.filter((e) => e.date === date);
-      return {
-        date,
-        nutrition: recorded ? totals : null,
-        events: logged,
-        coverage: recorded || logged.length ? 'recorded' : 'unknown',
-      };
-    }),
+    items: nutrition.items.map(
+      ({ date, recorded, foodLogged, waterLogged, waterMl, ...totals }) => {
+        const logged = timeline.filter((e) => e.date === date);
+        return {
+          date,
+          nutrition: foodLogged ? totals : null,
+          waterMl: waterLogged ? waterMl : null,
+          events: logged,
+          coverage: recorded || logged.length ? 'recorded' : 'unknown',
+        };
+      }
+    ),
   };
 }

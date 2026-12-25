@@ -197,7 +197,9 @@ struct HostedHealth {
         access = HealthAccess(consentRevision: revision ?? 0)
         records = state.records.filter { Self.handles($0.value.record.kind) }
         pending = Set(state.outbox.flatMap(\.mutations).filter { Self.handles($0.kind) }.map(\.key))
-        if enabled, let raw = records["healthAccess:" + HealthAccess.key]?.record.payload,
+        let key = "healthAccess:" + HealthAccess.key
+        let queued = state.outbox.flatMap(\.mutations).last { $0.key == key }
+        if enabled, let raw = queued?.payload ?? records[key]?.record.payload,
            let grant = try? JSONDecoder().decode(HealthAccess.self, from: Data(raw.utf8)),
            grant.consentRevision == revision { access = grant }
     }

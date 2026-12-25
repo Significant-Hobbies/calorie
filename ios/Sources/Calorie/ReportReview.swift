@@ -157,8 +157,11 @@ struct ReportReview: View {
             }
             if let saved = library.confirmed.first(where: { $0.id == report.id }),
                saved.shared != true, let hosted = HostedHealth(library.model?.hostedState) {
+                if !report.rows.allSatisfy(\.unitConfirmed) {
+                    Text("Before syncing, check missing units or mark “No unit on source” and confirm the correction.").font(.footnote)
+                }
                 Button("Sync confirmed results") { sharing = true }
-                    .disabled(saving || saved != report || !hosted.pending.isEmpty)
+                    .disabled(saving || saved != report || !hosted.pending.isEmpty || !report.rows.allSatisfy(\.unitConfirmed))
                     .confirmationDialog("Sync patient, lab, dates and verified results to your hosted journal? Connected AI apps can access them when allowed. The original stays here.", isPresented: $sharing, titleVisibility: .visible) {
                         Button("Sync results") {
                             saving = true
@@ -234,7 +237,7 @@ private struct ReadingEditor: View {
             LabeledContent("Test") { TextField("Original name", text: $row.label).multilineTextAlignment(.trailing) }
             LabeledContent("Result") { TextField("Include < or >", text: $row.result).multilineTextAlignment(.trailing) }
             LabeledContent("Unit") { TextField("As printed", text: $row.unit).multilineTextAlignment(.trailing) }
-            if row.exact != nil && row.unit.isEmpty {
+            if row.unit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Toggle("No unit on source", isOn: Binding(get: { row.unitless == true }, set: { row.unitless = $0 }))
             }
             LabeledContent("Range") { TextField("Reference interval", text: $row.range).multilineTextAlignment(.trailing) }

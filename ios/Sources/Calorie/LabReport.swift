@@ -52,9 +52,11 @@ struct LabReading: Identifiable, Codable, Equatable, Sendable {
         return a - b
     }
 
+    var unitConfirmed: Bool { !unit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || unitless == true }
+
     var complete: Bool {
         verified && !marker.isEmpty && !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            (exact == nil || !unit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || unitless == true) && page > 0
+            (exact == nil || unitConfirmed) && page > 0
     }
 }
 
@@ -427,7 +429,7 @@ struct SharedLab: Codable {
             [$0.label, $0.result, $0.unit, $0.range, $0.specimen, $0.method, $0.flag]
         }
         guard fields.allSatisfy({ $0.utf16.count <= 200 }),
-              rows.allSatisfy({ $0.complete && $0.page <= 10000 }),
+              rows.allSatisfy({ $0.complete && $0.page <= 10000 && $0.unitConfirmed }),
               recordType == "labReport", !rows.isEmpty, Set(rows.map(\.id)).count == rows.count else {
             throw LabIssue.incomplete
         }
