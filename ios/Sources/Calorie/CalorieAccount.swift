@@ -14,6 +14,7 @@ final class CalorieAccountAccess {
     }
 
     private(set) var state = State.checking
+    private(set) var journalOwner: String?
     private(set) var message: String?
     private let credentials: any CalorieCredentialStoring
     private let credentialState: (String) async throws -> ASAuthorizationAppleIDProvider.CredentialState
@@ -39,6 +40,7 @@ final class CalorieAccountAccess {
                 state = .locked
                 return
             }
+            journalOwner = saved.user
             do {
                 let current = try await credentialState(saved.user)
                 guard revision == check else { return }
@@ -59,6 +61,13 @@ final class CalorieAccountAccess {
             state = .locked
             message = "Couldn’t check your sign-in. Try continuing with Apple."
         }
+    }
+
+    func showSignInAfterUnlockFailure() {
+        guard state == .waitingForUnlock else { return }
+        revision = UUID()
+        state = .locked
+        message = "Unlock this device to continue with your existing account."
     }
 
     func complete(_ result: Result<ASAuthorization, any Error>) {
@@ -89,6 +98,7 @@ final class CalorieAccountAccess {
                 return
             }
             try credentials.save(.init(user: user, authorized: true))
+            journalOwner = user
             requiresNewSignIn = false
             state = .authorized
             message = nil
@@ -99,6 +109,7 @@ final class CalorieAccountAccess {
     }
 
     func revoke() {
+        journalOwner = nil
         requiresNewSignIn = true
         revision = UUID()
         state = .locked

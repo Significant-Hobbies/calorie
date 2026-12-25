@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 struct ProgressViewScreen: View {
     @Environment(AppModel.self) private var model
+    @Environment(CalorieAccountAccess.self) private var access
     @State private var rangeDays = 7
     @State private var historyDate = Date.now
 
@@ -31,9 +32,16 @@ struct ProgressViewScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 botanicalHeader("Progress", subtitle: "Patterns without punishment.")
-                NavigationLink { TrainingHistory() } label: {
-                    Label("Training history", systemImage: "dumbbell.fill").frame(minHeight: 44)
-                }
+                HStack(spacing: 12) {
+                    NavigationLink { TrainingHistory() } label: {
+                        Label("Training", systemImage: "dumbbell.fill").frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    if let owner = access.journalOwner {
+                        NavigationLink { HealthView(owner: owner).id(owner) } label: {
+                            Label("Health", systemImage: "cross.case.fill").frame(maxWidth: .infinity, minHeight: 48)
+                        }
+                    }
+                }.buttonStyle(.bordered).tint(CaloriePalette.mossStrong)
                 Picker("History range", selection: $rangeDays) {
                     Text("7 days").tag(7)
                     Text("30 days").tag(30)

@@ -4,6 +4,35 @@ import XCTest
 final class CalorieUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
 
+    func testWorkoutSetSurvivesSwitchingBackToFood() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--fresh-demo", "--live-demo", "-calorie-illustrated-onboarding-seen-v1", "YES"]
+        app.launch()
+        let log = app.buttons.ci("Complete set 2 of Bench press")
+        XCTAssertTrue(log.waitForExistence(timeout: 6))
+        log.tap()
+        let undo = app.buttons.ci("Undo set 2 of Bench press")
+        XCTAssertTrue(undo.waitForExistence(timeout: 4))
+        app.tabBars.buttons.ci("Today").tap()
+        XCTAssertTrue(app.buttons.ci("Log food").waitForExistence(timeout: 4))
+        app.tabBars.buttons.ci("Resume").tap()
+        XCTAssertTrue(undo.waitForExistence(timeout: 4))
+    }
+
+    func testMedicineShowsBothRoutinesAndCanUndoCreatine() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--fresh-demo", "--medicine-demo", "-calorie-illustrated-onboarding-seen-v1", "YES"]
+        app.launch()
+        let supplement = app.buttons.ci("Creatine, Either")
+        XCTAssertTrue(supplement.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons.ci("Morning routine, Morning").exists)
+        XCTAssertEqual(supplement.value as? String, "Taken")
+        supplement.tap()
+        let cleared = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Not logged"), object: supplement)
+        wait(for: [cleared], timeout: 4)
+        XCTAssertTrue(app.buttons.ci("Log food").exists)
+    }
+
     func testSignedOutLaunchRequiresAppleSignIn() {
         let app = XCUIApplication()
         app.launch()

@@ -287,6 +287,38 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertEqual(journal.totals(on: date), original.totals(on: date))
     }
 
+    func testHostedWorkoutRetryAndSecondReplicaDeletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (first, client, store) = try await settledHostedFixture(directory: root)
+        let secondStore = CalorieStore(fileURL: root.appending(path: "replica/journal.json"))
+        try await secondStore.saveEnvelope(store.loadEnvelope())
+        let second = model(store: secondStore, source: HostedSourceFixture(marker: true), client: client, mirror: HostedMirrorFixture())
+        await second.load()
+        first.setMCPRenewalForegroundActive(false)
+        let start = Workout("Legs", exercises: [Exercise("Squat")], now: Date(timeIntervalSince1970: 1_800_000_000))
+        await first.saveWorkout(start)
+        first.setMCPRenewalForegroundActive(true)
+        await first.syncNow()
+        XCTAssertEqual(first.hostedPendingCount, 1)
+        await first.syncNow()
+        XCTAssertEqual(first.hostedPendingCount, 0)
+        let attempts = await client.commitCalls
+        XCTAssertEqual(attempts.count, 2)
+        XCTAssertEqual(attempts.first, attempts.last)
+        await second.syncNow()
+        XCTAssertEqual(second.document.training, [start])
+        await second.syncNow()
+        XCTAssertEqual(second.document.training, [start])
+        first.setMCPRenewalForegroundActive(false)
+        await first.saveWorkout(nil, replacing: start)
+        first.setMCPRenewalForegroundActive(true)
+        await first.syncNow()
+        await second.syncNow()
+        XCTAssertTrue(second.document.training.isEmpty)
+        XCTAssertEqual(first.document.foodEntries, second.document.foodEntries)
+    }
+
     func testTrainingSurvivesRelaunchAndRejectsStaleSets() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

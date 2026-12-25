@@ -13,6 +13,10 @@ struct LiveWorkout: View {
     @State private var name = ""
     @State private var renaming = false
 
+    private var freeSets: Int {
+        200 - workout.exercises.reduce(0) { $0 + $1.sets.count }
+    }
+
     private struct Edit: Identifiable {
         let move: Exercise
         let set: TrainingSet
@@ -38,13 +42,13 @@ struct LiveWorkout: View {
                     exercise(move, index: index)
                 }
                 Button { adding = true } label: { Label("Add exercise", systemImage: "plus") }
-                    .trainingAction()
+                    .trainingAction().disabled(workout.exercises.count >= 40 || freeSets == 0)
                 Button("Discard workout", role: .destructive) { discarding = true }
                     .frame(maxWidth: .infinity, minHeight: 44)
             }
             .padding(18).frame(maxWidth: 620).frame(maxWidth: .infinity)
         }
-        .disabled(busy)
+        .allowsHitTesting(!busy)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button(action: minimize) {
@@ -63,19 +67,23 @@ struct LiveWorkout: View {
         }
         .confirmationDialog("Discard all sets?", isPresented: $discarding, titleVisibility: .visible) {
             Button("Discard workout", role: .destructive) {
-                Task { await model.saveWorkout(nil, replacing: workout) }
+                Task {
+                    if !(await model.saveWorkout(nil, replacing: workout)), model.message == nil {
+                        model.message = "Couldn’t discard this workout. Try again."
+                    }
+                }
             }
         }
         .alert("Workout name", isPresented: $renaming) {
             TextField("Name", text: $name)
             Button("Save") { change { $0.name = name } }
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.count > 80)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || name.utf16.count > 80)
             Button("Cancel", role: .cancel) {}
         }
         .sheet(isPresented: $adding) {
             ExercisePicker { title in
                 let last = previous(title)?.logged.map(\.fresh) ?? []
-                change { $0.exercises.append(Exercise(title, sets: last.isEmpty ? [TrainingSet()] : last)) }
+                change { $0.exercises.append(Exercise(title, sets: last.isEmpty ? [TrainingSet()] : Array(last.prefix(freeSets)))) }
             }
         }
         .sheet(item: $editing) { edit in
@@ -109,7 +117,10 @@ struct LiveWorkout: View {
         busy = true
         Task {
             defer { busy = false }
-            await model.saveWorkout(next, replacing: workout)
+            guard await model.saveWorkout(next, replacing: workout) else {
+                if model.message == nil { model.message = "Couldn’t update the workout. Your last saved sets are still here." }
+                return
+            }
         }
     }
 
@@ -172,7 +183,7 @@ struct LiveWorkout: View {
                 Label("Add set", systemImage: "plus").font(.subheadline.bold())
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .background(CaloriePalette.surface, in: RoundedRectangle(cornerRadius: 13))
-            }
+            }.disabled(freeSets == 0)
         }
     }
 

@@ -20,11 +20,13 @@ struct WorkoutView: View {
     @State private var creating = false
     @State private var selecting: Workout?
     @State private var minimized = false
+    @State private var chosen: UUID?
     @State private var busy = false
 
     var body: some View {
         Group {
-            if let workout = model.document.currentWorkout, !minimized {
+            let open = model.document.training.filter(\.active)
+            if !minimized, let workout = open.first(where: { $0.id == chosen }) ?? (open.count == 1 ? open.first : nil) {
                 LiveWorkout(workout: workout) { minimized = true }.id(workout.id)
             } else {
                 home
@@ -69,6 +71,7 @@ struct WorkoutView: View {
             defer { busy = false }
             if await model.saveWorkout(workout) {
                 selecting = nil
+                chosen = workout.id
                 minimized = false
             }
         }
@@ -82,16 +85,18 @@ struct WorkoutView: View {
                     Spacer()
                     NavigationLink("History") { TrainingHistory() }.frame(minHeight: 44)
                 }
-                if let current = model.document.currentWorkout {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack {
-                            Text(current.name).font(CalorieType.title2.bold())
-                            Spacer()
-                            Text(current.started, style: .timer).monospacedDigit()
-                        }
-                        Text("\(current.count) sets logged").foregroundStyle(.secondary)
-                        Button("Resume workout") { minimized = false }.trainingAction()
-                    }.botanicalCard()
+                if model.document.currentWorkout != nil {
+                    ForEach(model.document.training.filter(\.active)) { current in
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack {
+                                Text(current.name).font(CalorieType.title2.bold())
+                                Spacer()
+                                Text(current.started, style: .timer).monospacedDigit()
+                            }
+                            Text("\(current.started.formatted(date: .abbreviated, time: .shortened)) · \(current.count) sets logged").foregroundStyle(.secondary)
+                            Button("Resume workout") { chosen = current.id; minimized = false }.trainingAction()
+                        }.botanicalCard()
+                    }
                 } else {
                     VStack(alignment: .leading, spacing: 16) {
                         Image(systemName: "dumbbell.fill").font(.title).foregroundStyle(CaloriePalette.mossStrong)
@@ -203,7 +208,7 @@ private struct WorkoutBuilder: View {
                             else { failed = true }
                             saving = false
                         }
-                    }.disabled(saving || moves.isEmpty || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.count > 80)
+                    }.disabled(saving || moves.isEmpty || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.utf16.count > 80 || moves.reduce(0, { $0 + $1.sets.count }) > 200)
                 }
             }
             .sheet(isPresented: $adding) { ExercisePicker { moves.append(Exercise($0)) } }
@@ -222,7 +227,7 @@ struct ExercisePicker: View {
         let names = Set((Workout.starters + model.document.training).flatMap { $0.exercises.map(\.name) })
         NavigationStack {
             List {
-                if !query.isEmpty, query.count <= 80, !names.contains(where: { $0.lowercased() == query.lowercased() }) {
+                if !query.isEmpty, query.utf16.count <= 80, !names.contains(where: { $0.lowercased() == query.lowercased() }) {
                     Button("Add “\(query)”") { choose(query); dismiss() }
                 }
                 ForEach(names.sorted().filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }, id: \.self) { name in
@@ -243,25 +248,27 @@ struct TrainingHistory: View {
     var body: some View {
         let sessions = model.document.history
         let names = Set(sessions.flatMap { $0.exercises.map(\.name) }).sorted()
-        let move = selected.isEmpty ? names.first ?? "" : selected
+        let move = names.contains(selected) ? selected : (names.first ?? "")
         let points = sessions.reversed().compactMap { workout -> Lift? in
             let sets = workout.exercises.filter { $0.name == move }.flatMap(\.logged).filter { !$0.warmup }
             guard let best = sets.map(\.kg).max() else { return nil }
-            return Lift(date: workout.started, weight: best, reps: sets.map(\.reps).max() ?? 0)
+            return Lift(id: workout.id, date: workout.started, weight: best, reps: sets.map(\.reps).max() ?? 0)
         }
         List {
             if !names.isEmpty {
                 Section("Personal best") {
-                    Picker("Exercise", selection: $selected) {
+                    Picker("Exercise", selection: Binding(get: { move }, set: { selected = $0 })) {
                         ForEach(names, id: \.self) { Text($0).tag($0) }
-                    }.onAppear { if selected.isEmpty { selected = move } }
+                    }.onChange(of: names, initial: true) { _, _ in selected = move }
                     if let best = points.map(\.weight).max() {
                         let load = best > 0
                         Text(load ? "\(best.formatted()) kg" : "\(points.map(\.reps).max() ?? 0) reps").font(.title.bold())
-                        Chart(points, id: \.date) { point in
+                        Chart(points, id: \.id) { point in
                             PointMark(x: .value("Date", point.date), y: .value(load ? "kg" : "Reps", load ? point.weight : Double(point.reps)))
                         }.frame(height: 125).foregroundStyle(CaloriePalette.mossStrong)
                         Text("Best working set per workout · warm-ups excluded").font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Text("Only warm-ups logged. Working sets appear here.").foregroundStyle(.secondary)
                     }
                 }
                 Section("Workouts") {
@@ -280,7 +287,7 @@ struct TrainingHistory: View {
         .navigationTitle("Training history")
     }
 
-    private struct Lift { let date: Date; let weight: Double; let reps: Int }
+    private struct Lift { let id: UUID; let date: Date; let weight: Double; let reps: Int }
 }
 
 private struct WorkoutDetail: View {

@@ -1,0 +1,79 @@
+import XCTest
+import UIKit
+@testable import Calorie
+
+@MainActor
+final class LabReportTests: XCTestCase {
+    func testBoundsAliasAndDistinctTests() throws {
+        let rows = LabImport.candidates([
+            "Ferritin 57.2 ng/mL 20-250\nHbA1c 5.4 %\nLp(a) <12 mg/dL\nFree T4 1.1 ng/dL",
+            "Serum Ferritin 57.2 ng/mL 20-250\nIron 39 µg/dL\nT4 7.2 µg/dL"
+        ])
+        XCTAssertEqual(rows.count, 6)
+        XCTAssertEqual(rows[0].range, "20-250")
+        XCTAssertEqual(rows[2].result, "<12")
+        XCTAssertNil(rows[2].exact)
+        XCTAssertNil(rows[2].delta(from: rows[2]))
+        XCTAssertNotEqual(rows[3].marker, rows[5].marker)
+        XCTAssertEqual(rows[5].page, 2)
+        XCTAssertFalse(rows[0].complete)
+        var current = rows[0]
+        current.result = "42.6"
+        XCTAssertEqual(try XCTUnwrap(current.delta(from: rows[0])), -14.6, accuracy: 0.0001)
+        current.unit = "mg/L"
+        XCTAssertNil(current.delta(from: rows[0]))
+        current.result = "-2"
+        XCTAssertEqual(current.exact, -2)
+        current.result = ""
+        XCTAssertNil(current.exact)
+    }
+
+    func testScopedDraftCorrectionAndOriginalDeletion() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = LabArchive(owner: "fixture", base: root)
+        let other = LabArchive(owner: "other", base: root)
+        let data = Data("unit,reading,label,range\nng/mL,42.6,\"Ferritin, serum\",20-250".utf8)
+        var report = try await archive.stage(data, type: "csv")
+        XCTAssertFalse(report.confirmed)
+        let original = await archive.original(report)
+        let url = try XCTUnwrap(original)
+        XCTAssertEqual(try Data(contentsOf: url), data)
+        let foreign = try await other.list()
+        XCTAssertTrue(foreign.isEmpty)
+        do { _ = try await archive.stage(data, type: "csv"); XCTFail() } catch LabIssue.duplicate {}
+        report.rows = LabImport.mapCSV(try XCTUnwrap(report.pages.first), columns: [2,1,0,3])
+        XCTAssertEqual(report.rows.first?.label, "Ferritin, serum")
+        report.confirmed = true
+        do { _ = try await archive.save(report); XCTFail() } catch LabIssue.incomplete {}
+        report.patient = "Synthetic"
+        report.lab = "Example"
+        report.rows[0].verified = true
+        let saved = try await archive.save(report)
+        XCTAssertEqual(saved.version, 2)
+        var correction = saved
+        correction.rows[0].result = "43"
+        let revised = try await archive.save(correction)
+        XCTAssertTrue(revised.csv.contains("\"43\""))
+        do { try await archive.delete(saved); XCTFail() } catch LabIssue.stale {}
+        try await archive.delete(revised)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        let remaining = try await archive.list()
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testEmbeddedPDFKeepsUnknownRowsAndPageNumbers() throws {
+        let pdf = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 500, height: 600)).pdfData { context in
+            for line in ["Serum ferritin 57.2 ng/mL 20-250", "HbA1c 5.4 %"] {
+                context.beginPage()
+                ("Unknown observation, review this handwritten measurement" as NSString).draw(at: CGPoint(x: 20, y: 40), withAttributes: nil)
+                (line as NSString).draw(at: CGPoint(x: 20, y: 70), withAttributes: nil)
+            }
+        }
+        let draft = try LabImport.extract(pdf, type: "pdf")
+        XCTAssertEqual(draft.pages.count, 2)
+        XCTAssertTrue(draft.pages[0].contains("Unknown observation"))
+        XCTAssertEqual(draft.rows.last?.page, 2)
+        XCTAssertFalse(draft.confirmed)
+    }
+}
