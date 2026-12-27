@@ -36,6 +36,7 @@
 		6C77923823355D303B5FF0AA /* CloudJournal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F7F06E256D2C0050248110B /* CloudJournal.swift */; };
 		6E1A50B79481FBE011B68BCE /* HealthView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7769B927BCD81C6658C6422 /* HealthView.swift */; };
 		6F65D34632FD28BAE0BAB1C2 /* CalorieApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06FC3F1464E7826DACD45FA1 /* CalorieApp.swift */; };
+		708F9E5941EE8D2BC795E566 /* Exercises.json in Resources */ = {isa = PBXBuildFile; fileRef = 960818435B72B3B382D3D75C /* Exercises.json */; };
 		78E4CFBE00AEC0B522208260 /* CalorieCoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B7DFC8284B00F4651697FFE /* CalorieCoreTests.swift */; };
 		7F8B822CEA8788E785EC7376 /* Training.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA960A430D1C87830C12BDF3 /* Training.swift */; };
 		8356EFC6244193FC06E9CDE7 /* CalorieOnboardingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72D5C2AB785FC4AB4B577760 /* CalorieOnboardingView.swift */; };
@@ -148,6 +149,7 @@
 		7EBB9C0250E25F5C5E03B058 /* CalorieHostedJournal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CalorieHostedJournal.swift; sourceTree = "<group>"; };
 		82843A6E095B0D695BE975A9 /* QuickLogView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLogView.swift; sourceTree = "<group>"; };
 		8ACE5415BD48E3808BAF96FF /* Domain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Domain.swift; sourceTree = "<group>"; };
+		960818435B72B3B382D3D75C /* Exercises.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Exercises.json; sourceTree = "<group>"; };
 		999A9A642DBE09F3AF3DFEC7 /* CalorieTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CalorieTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		9F7F06E256D2C0050248110B /* CloudJournal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudJournal.swift; sourceTree = "<group>"; };
 		A3EA5591F28D4301F4708BD9 /* CalorieCoreTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = CalorieCoreTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -206,6 +208,7 @@
 			isa = PBXGroup;
 			children = (
 				582EBD53FE4DBDD1F1280E47 /* Assets.xcassets */,
+				960818435B72B3B382D3D75C /* Exercises.json */,
 				0784046F52F660D200F04976 /* PrivacyInfo.xcprivacy */,
 			);
 			path = Resources;
@@ -487,6 +490,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				909325DDD59D256FDE585104 /* Assets.xcassets in Resources */,
+				708F9E5941EE8D2BC795E566 /* Exercises.json in Resources */,
 				46F7A58C2594B5E28EC62189 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

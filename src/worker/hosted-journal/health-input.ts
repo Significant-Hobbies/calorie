@@ -13,7 +13,11 @@ export const workout = z.strictObject({
   started: instant,
   ended: instant.optional(),
   restUntil: instant.optional(),
-  template: z.boolean(),
+  template: z
+    .boolean()
+    .describe(
+      'Use true for a planned routine. Leave ended and set completion times unset until performed.'
+    ),
   exercises: z
     .array(
       z.strictObject({
@@ -24,6 +28,15 @@ export const workout = z.strictObject({
           .max(80)
           .refine((value) => value.trim().length > 0),
         paired: z.boolean(),
+        demoID: z
+          .string()
+          .min(1)
+          .max(96)
+          .regex(/^[A-Za-z0-9_-]+$/u)
+          .describe(
+            'Optional verified Free Exercise DB directory ID for start and end images, e.g. Air_Bike. Omit if unknown. Custom exercise names are welcome.'
+          )
+          .optional(),
         sets: z
           .array(
             z.strictObject({
@@ -107,6 +120,12 @@ const remove = write.extend({ id: uuid, expectedVersion: version });
 const proposal = z.strictObject({ report: labReport, expectedVersion: version.nullable() });
 export const healthInputs = {
   list_workouts: page.extend({
+    catalogue: z
+      .boolean()
+      .optional()
+      .describe(
+        'Return exercise names and search terms from the built-in catalogue and saved workouts. Filter with exercise.'
+      ),
     exercise: text.optional(),
     from: instant.optional(),
     through: instant.optional(),

@@ -410,7 +410,7 @@ private struct HealthPermissions: View {
 
     var body: some View {
         Section {
-            DisclosureGroup("AI access", isExpanded: $expanded) {
+            DisclosureGroup(isExpanded: $expanded) {
                 if hosted.enabled {
                     permission("Shared lab results", \.reports)
                     permission("Workouts & routines", \.workouts)
@@ -418,6 +418,13 @@ private struct HealthPermissions: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 } else {
                     Text("Enable hosted MCP in You before granting access here.").font(.footnote)
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("AI access")
+                    if hosted.enabled {
+                        Text(accessSummary).font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
             }
             if !hosted.pending.isEmpty {
@@ -430,6 +437,18 @@ private struct HealthPermissions: View {
         }.listRowBackground(CaloriePalette.surface)
     }
 
+    private var accessSummary: String {
+        if saving || hosted.pending.contains("healthAccess:" + HealthAccess.key) {
+            return "Waiting for permission changes to sync"
+        }
+        switch (hosted.access.reports, hosted.access.workouts) {
+        case (true, true): return "Lab results and workouts shared"
+        case (true, false): return "Lab results shared · Workouts off"
+        case (false, true): return "Workouts shared · Lab results off"
+        case (false, false): return "Lab results and workouts off"
+        }
+    }
+
     private func permission(_ title: String, _ key: WritableKeyPath<HealthAccess, Bool>) -> some View {
         Toggle(title, isOn: Binding(get: { hosted.access[keyPath: key] }, set: { enabled in
             var access = hosted.access
@@ -439,7 +458,8 @@ private struct HealthPermissions: View {
                 defer { saving = false }
                 do {
                     let mutation = try hosted.mutation(kind: access.recordType, id: access.id, data: access)
-                    try await library.model?.enqueueHealth(mutation, epoch: hosted.epoch, revision: hosted.revision)
+                    guard let model = library.model else { throw LabIssue.stale }
+                    try await model.enqueueHealth(mutation, epoch: hosted.epoch, revision: hosted.revision)
                 } catch { library.error = "Access was not changed. Refresh your journal and try again." }
             }
         })).disabled(saving || hosted.pending.contains("healthAccess:" + HealthAccess.key))

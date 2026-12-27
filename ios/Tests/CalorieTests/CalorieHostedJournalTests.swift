@@ -247,6 +247,19 @@ private actor HostedTransportFixture: CalorieHostedTransport {
 
 @MainActor
 final class CalorieHostedJournalTests: XCTestCase {
+    @MainActor
+    func testCatalogueAndCustomPlan() throws {
+        XCTAssertEqual(ExerciseCatalogue.terms.count, 99)
+        let plan = Workout("Core", exercises: [Exercise("Alternating bicycle", demoID: "Air_Bike")], template: true)
+        let restored = try JSONDecoder().decode(Workout.self, from: JSONEncoder().encode(plan))
+        XCTAssertEqual(restored.exercises.first?.prescription, "1 set × 8 reps")
+        XCTAssertTrue(restored.isValid)
+        XCTAssertEqual(restored.copy().exercises.first?.demoID, "Air_Bike")
+        XCTAssertEqual(ExerciseCatalogue.matches("alternating bicycle", training: [restored]), ["Alternating bicycle"])
+        XCTAssertTrue(ExerciseCatalogue.matches("flat bench", training: []).contains("Bench press"))
+        XCTAssertFalse(Workout("Invalid", exercises: [Exercise("Row", demoID: "../bad")]).isValid)
+    }
+
     private func model(store: CalorieStore, source: HostedSourceFixture, client: HostedTransportFixture, mirror: HostedMirrorFixture) -> AppModel {
         let directory = store.fileURL.deletingLastPathComponent()
         let runtime = MirrorRuntime(transports: [mirror], store: MirrorBookkeepingStore(fileURL: directory.appending(path: "mirror.json")))
@@ -296,6 +309,76 @@ final class CalorieHostedJournalTests: XCTestCase {
         XCTAssertEqual(journal.routineCheckIns.filter { $0.routineID == supplement.id }.count, 1)
         XCTAssertEqual(journal.foodEntries, original.foodEntries)
         XCTAssertEqual(journal.totals(on: date), original.totals(on: date))
+    }
+
+    func testSubstitutionPreservesLoggedSetsAndRoutine() throws {
+        let plan = Workout("Push", exercises: [
+            Exercise("Bench press", sets: [TrainingSet(kg: 60, reps: 6), TrainingSet(kg: 55, reps: 8), TrainingSet(kg: 50, reps: 10)])
+        ], template: true)
+        var live = plan.copy()
+        let replacement = Exercise("Dumbbell bench press", demoID: "Dumbbell_Bench_Press")
+        let stale = live.exercises[0]
+        live.exercises[0].sets[0].completed = .now
+        live.exercises[0].sets[1].completed = .now
+        let original = live.exercises[0]
+        XCTAssertFalse(live.switchExercise(stale, to: replacement))
+        XCTAssertTrue(live.switchExercise(original, to: replacement))
+        XCTAssertEqual(live.exercises[0].sets, original.logged)
+        XCTAssertEqual(live.exercises[1].demoID, replacement.demoID)
+        XCTAssertEqual(live.exercises[1].sets.map(\.kg), [0])
+        XCTAssertEqual(live.exercises[1].sets.map(\.reps), [10])
+        XCTAssertEqual(live.count, 2)
+        XCTAssertEqual(plan.exercises.count, 1)
+        XCTAssertEqual(plan.exercises[0].sets.count, 3)
+        XCTAssertFalse(live.switchExercise(live.exercises[0], to: replacement))
+        live.exercises[1].sets[0].kg = 20
+        live.exercises[1].sets[0].completed = .now
+        live.finish()
+        let history = try JSONDecoder().decode(Workout.self, from: JSONEncoder().encode(live))
+        XCTAssertTrue(history.isValid)
+        XCTAssertEqual(history.exercises.map(\.name), ["Bench press", "Dumbbell bench press"])
+        XCTAssertEqual(history.exercises.flatMap(\.logged).map(\.kg), [60, 55, 20])
+        XCTAssertEqual(history.exercises.flatMap(\.logged).map(\.reps), [6, 8, 10])
+    }
+
+    func testWorkoutPermissionSurvivesLostAcknowledgmentAndRelaunchWithoutChangingLabs() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (native, client, store) = try await settledHostedFixture(directory: root)
+        let initial = try XCTUnwrap(HostedHealth(native.hostedState))
+        XCTAssertTrue(initial.enabled)
+        var grant = initial.access
+        grant.reports = true
+        let labs = try initial.mutation(kind: grant.recordType, id: grant.id, data: grant)
+        native.setMCPRenewalForegroundActive(false)
+        try await native.enqueueHealth(labs, epoch: initial.epoch, revision: initial.revision)
+        native.setMCPRenewalForegroundActive(true)
+        for _ in 0..<3 {
+            await native.syncNow()
+            while native.isSyncing { await Task.yield() }
+        }
+        let synced = try XCTUnwrap(HostedHealth(native.hostedState))
+        XCTAssertTrue(synced.pending.isEmpty)
+        XCTAssertEqual(synced.access, grant)
+        grant.workouts = true
+        let update = try synced.mutation(kind: grant.recordType, id: grant.id, data: grant)
+        XCTAssertNotNil(update.expectedVersion)
+        native.setMCPRenewalForegroundActive(false)
+        try await native.enqueueHealth(update, epoch: synced.epoch, revision: synced.revision)
+        let relaunched = model(store: store, source: HostedSourceFixture(marker: true), client: client, mirror: HostedMirrorFixture())
+        await relaunched.load()
+        await relaunched.syncNow()
+        while relaunched.isSyncing { await Task.yield() }
+        let persisted = try await store.loadEnvelope()
+        let restored = try XCTUnwrap(HostedHealth(persisted.hosted))
+        XCTAssertTrue(restored.pending.isEmpty)
+        XCTAssertEqual(restored.access, grant)
+        await client.revokeMcpForTest()
+        await relaunched.syncNow()
+        let revoked = try XCTUnwrap(HostedHealth(relaunched.hostedState))
+        XCTAssertFalse(revoked.enabled)
+        XCTAssertFalse(revoked.access.workouts)
+        XCTAssertFalse(revoked.access.reports)
     }
 
     func testSharedLabsSurviveLostReceiptAndStayOutOfFoodAndOriginals() async throws {

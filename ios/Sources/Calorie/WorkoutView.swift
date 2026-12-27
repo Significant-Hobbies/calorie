@@ -14,11 +14,24 @@ extension Workout {
     }
 }
 
+extension Exercise {
+    var prescription: String {
+        guard let first = sets.first else { return "No sets" }
+        let count = sets.count == 1 ? "1 set" : "\(sets.count) sets"
+        guard sets.allSatisfy({ $0.kg == first.kg && $0.reps == first.reps }) else {
+            return count + " · " + sets.map { $0.kg == 0 ? "\($0.reps) reps" : $0.summary }.joined(separator: ", ")
+        }
+        let weight = first.kg == 0 ? "" : " · \(first.kg.formatted()) kg"
+        return "\(count) × \(first.reps) reps" + weight
+    }
+}
+
 struct WorkoutView: View {
     @Environment(AppModel.self) private var model
     @State private var starters = Workout.starters
     @State private var creating = false
     @State private var selecting: Workout?
+    @State private var confirmingRemoval = false
     @State private var minimized = false
     @State private var chosen: UUID?
     @State private var busy = false
@@ -40,27 +53,50 @@ struct WorkoutView: View {
             }
         }
         .sheet(item: $selecting) { plan in
+            let saved = model.document.training.first { $0.id == plan.id }
+            let stale = saved != plan && !starters.contains(plan)
             NavigationStack {
                 List {
-                    Section("Exercises") {
+                    Section {
                         ForEach(plan.exercises) { move in
-                            LabeledContent(move.name, value: "\(move.sets.count) sets")
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(move.name).font(CalorieType.headline)
+                                    Text(move.prescription).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                ExerciseDemo(move: move)
+                            }
                         }
+                    } header: {
+                        Text(plan.name).textCase(nil).font(CalorieType.title2.bold()).foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Button("Start workout") {
-                        start(plan.copy())
-                    }
-                    .disabled(busy || model.document.currentWorkout != nil)
-                    if model.document.training.contains(plan), plan.template {
-                        Button("Remove routine", role: .destructive) {
-                            Task { if await model.saveWorkout(nil, replacing: plan) { selecting = nil } }
-                        }
+                    if saved == plan {
+                        Button("Remove routine", role: .destructive) { confirmingRemoval = true }
+                            .disabled(busy)
+                            .confirmationDialog("Remove this routine?", isPresented: $confirmingRemoval, titleVisibility: .visible) {
+                                Button("Remove routine", role: .destructive) {
+                                    Task { if await model.saveWorkout(nil, replacing: plan) { selecting = nil } }
+                                }
+                            }
                     }
                 }
-                .navigationTitle(plan.name)
+                .safeAreaInset(edge: .bottom) {
+                    VStack {
+                        if stale {
+                            Text("This routine changed. Close it and reopen the latest version.").font(.footnote)
+                        }
+                        Button("Start workout") { start(plan.copy()) }
+                            .trainingAction()
+                            .disabled(stale || busy || model.document.currentWorkout != nil)
+                    }
+                    .padding().background(.regularMaterial)
+                }
+                .navigationTitle("Routine")
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("Close") { selecting = nil } }
             }
-            .presentationDetents([.medium, .large])
         }
     }
 
@@ -135,7 +171,7 @@ struct WorkoutView: View {
 private extension Workout {
     var details: String {
         let minutes = max(0, Int((ended ?? started).timeIntervalSince(started) / 60))
-        return "\(started.formatted(.dateTime.month().day())) · \(count) sets · \(minutes) min"
+        return "\(started.formatted(.dateTime.month().day())) · \(count) \(count == 1 ? "set" : "sets") · \(minutes) min"
     }
 }
 
@@ -211,8 +247,68 @@ private struct WorkoutBuilder: View {
                     }.disabled(saving || moves.isEmpty || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.utf16.count > 80 || moves.reduce(0, { $0 + $1.sets.count }) > 200)
                 }
             }
-            .sheet(isPresented: $adding) { ExercisePicker { moves.append(Exercise($0)) } }
+            .sheet(isPresented: $adding) { ExercisePicker { moves.append($0) } }
         }
+    }
+}
+
+struct ExerciseDemo: View {
+    let move: Exercise
+    @State private var showing = false
+
+    var body: some View {
+        if let id = move.demoID, move.hasValidDemo {
+            Button { showing = true } label: {
+                Image(systemName: "photo.on.rectangle").frame(width: 44, height: 44)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Show demonstration for \(move.name)")
+            .sheet(isPresented: $showing) {
+                NavigationStack {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            ForEach(0..<2) { position in
+                                let url = URL(string: "https://raw.githubusercontent.com/yuhonas/free-exercise-db/main/exercises/\(id)/\(position).jpg")
+                                AsyncImage(url: url) { phase in
+                                    switch phase {
+                                    case .success(let image):
+                                        image.resizable().scaledToFit()
+                                            .accessibilityLabel(position == 0 ? "Start position" : "End position")
+                                    case .failure:
+                                        Label("Image unavailable", systemImage: "photo").foregroundStyle(.secondary)
+                                    default: ProgressView()
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 120)
+                            }
+                            Text("Free Exercise DB · GitHub").font(.caption).foregroundStyle(.secondary)
+                        }.padding()
+                    }
+                    .navigationTitle(move.name)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Done") { showing = false } }
+                }
+            }
+        }
+    }
+}
+
+enum ExerciseCatalogue {
+    static let terms: [String: String] = {
+        guard let url = Bundle.main.url(forResource: "Exercises", withExtension: "json"),
+              let data = try? Data(contentsOf: url) else { return [:] }
+        return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+    }()
+
+    static func matches(_ query: String, training: [Workout]) -> [String] {
+        var names = Dictionary(uniqueKeysWithValues: terms.keys.map { ($0.lowercased(), $0) })
+        for workout in Workout.starters + training {
+            for move in workout.exercises { names[move.key] = move.name }
+        }
+        return names.values.filter { name in
+            query.isEmpty || name.localizedCaseInsensitiveContains(query) ||
+                terms[name]?.localizedCaseInsensitiveContains(query) == true
+        }.sorted()
     }
 }
 
@@ -220,22 +316,39 @@ struct ExercisePicker: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
-    let choose: (String) -> Void
+    var replacing: Exercise? = nil
+    let choose: (Exercise) -> Void
+
+    private func select(_ name: String) {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let demo = model.document.training.sorted { $0.started > $1.started }
+            .lazy.flatMap(\.exercises).first { $0.key == key && $0.demoID != nil }?.demoID
+        choose(Exercise(name, demoID: demo))
+        dismiss()
+    }
 
     var body: some View {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let names = Set((Workout.starters + model.document.training).flatMap { $0.exercises.map(\.name) })
+        let names = ExerciseCatalogue.matches(query, training: model.document.training)
         NavigationStack {
             List {
-                if !query.isEmpty, query.utf16.count <= 80, !names.contains(where: { $0.lowercased() == query.lowercased() }) {
-                    Button("Add “\(query)”") { choose(query); dismiss() }
+                if let replacing {
+                    Section {
+                        Text("Switching from \(replacing.name)").font(.headline)
+                        Text("Completed sets stay logged. Remaining sets keep their reps and reset weight. Your routine stays the same.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
                 }
-                ForEach(names.sorted().filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }, id: \.self) { name in
-                    Button(name) { choose(name); dismiss() }
+                if !query.isEmpty, query.utf16.count <= 80, query.lowercased() != replacing?.key,
+                   !names.contains(where: { $0.lowercased() == query.lowercased() }) {
+                    Button("Add “\(query)”") { select(query) }
+                }
+                ForEach(names, id: \.self) { name in
+                    Button(name) { select(name) }.disabled(name.lowercased() == replacing?.key)
                 }
             }
             .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search or enter any exercise")
-            .navigationTitle("Add exercise")
+            .navigationTitle(replacing == nil ? "Add exercise" : "Switch exercise")
             .toolbar { Button("Cancel") { dismiss() } }
         }
     }
