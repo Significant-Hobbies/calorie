@@ -14,11 +14,24 @@ extension Workout {
     }
 }
 
+extension Exercise {
+    var prescription: String {
+        guard let first = sets.first else { return "No sets" }
+        let count = sets.count == 1 ? "1 set" : "\(sets.count) sets"
+        guard sets.allSatisfy({ $0.kg == first.kg && $0.reps == first.reps }) else {
+            return count + " · " + sets.map { $0.kg == 0 ? "\($0.reps) reps" : $0.summary }.joined(separator: ", ")
+        }
+        let weight = first.kg == 0 ? "" : " · \(first.kg.formatted()) kg"
+        return "\(count) × \(first.reps) reps" + weight
+    }
+}
+
 struct WorkoutView: View {
     @Environment(AppModel.self) private var model
     @State private var starters = Workout.starters
     @State private var creating = false
     @State private var selecting: Workout?
+    @State private var confirmingRemoval = false
     @State private var minimized = false
     @State private var chosen: UUID?
     @State private var busy = false
@@ -40,30 +53,50 @@ struct WorkoutView: View {
             }
         }
         .sheet(item: $selecting) { plan in
+            let saved = model.document.training.first { $0.id == plan.id }
+            let stale = saved != plan && !starters.contains(plan)
             NavigationStack {
                 List {
-                    Section("Exercises") {
+                    Section {
                         ForEach(plan.exercises) { move in
-                            LabeledContent(move.name) {
-                                Text("\(move.sets.count) sets")
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(move.name).font(CalorieType.headline)
+                                    Text(move.prescription).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                Spacer()
                                 ExerciseDemo(move: move)
                             }
                         }
+                    } header: {
+                        Text(plan.name).textCase(nil).font(CalorieType.title2.bold()).foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Button("Start workout") {
-                        start(plan.copy())
-                    }
-                    .disabled(busy || model.document.currentWorkout != nil)
-                    if model.document.training.contains(plan), plan.template {
-                        Button("Remove routine", role: .destructive) {
-                            Task { if await model.saveWorkout(nil, replacing: plan) { selecting = nil } }
-                        }
+                    if saved == plan {
+                        Button("Remove routine", role: .destructive) { confirmingRemoval = true }
+                            .disabled(busy)
+                            .confirmationDialog("Remove this routine?", isPresented: $confirmingRemoval, titleVisibility: .visible) {
+                                Button("Remove routine", role: .destructive) {
+                                    Task { if await model.saveWorkout(nil, replacing: plan) { selecting = nil } }
+                                }
+                            }
                     }
                 }
-                .navigationTitle(plan.name)
+                .safeAreaInset(edge: .bottom) {
+                    VStack {
+                        if stale {
+                            Text("This routine changed. Close it and reopen the latest version.").font(.footnote)
+                        }
+                        Button("Start workout") { start(plan.copy()) }
+                            .trainingAction()
+                            .disabled(stale || busy || model.document.currentWorkout != nil)
+                    }
+                    .padding().background(.regularMaterial)
+                }
+                .navigationTitle("Routine")
+                .navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("Close") { selecting = nil } }
             }
-            .presentationDetents([.medium, .large])
         }
     }
 
@@ -138,7 +171,7 @@ struct WorkoutView: View {
 private extension Workout {
     var details: String {
         let minutes = max(0, Int((ended ?? started).timeIntervalSince(started) / 60))
-        return "\(started.formatted(.dateTime.month().day())) · \(count) sets · \(minutes) min"
+        return "\(started.formatted(.dateTime.month().day())) · \(count) \(count == 1 ? "set" : "sets") · \(minutes) min"
     }
 }
 
@@ -283,6 +316,7 @@ struct ExercisePicker: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
+    var replacing: Exercise? = nil
     let choose: (Exercise) -> Void
 
     private func select(_ name: String) {
@@ -298,15 +332,23 @@ struct ExercisePicker: View {
         let names = ExerciseCatalogue.matches(query, training: model.document.training)
         NavigationStack {
             List {
-                if !query.isEmpty, query.utf16.count <= 80, !names.contains(where: { $0.lowercased() == query.lowercased() }) {
+                if let replacing {
+                    Section {
+                        Text("Switching from \(replacing.name)").font(.headline)
+                        Text("Completed sets stay logged. Remaining sets keep their reps and reset weight. Your routine stays the same.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                if !query.isEmpty, query.utf16.count <= 80, query.lowercased() != replacing?.key,
+                   !names.contains(where: { $0.lowercased() == query.lowercased() }) {
                     Button("Add “\(query)”") { select(query) }
                 }
                 ForEach(names, id: \.self) { name in
-                    Button(name) { select(name) }
+                    Button(name) { select(name) }.disabled(name.lowercased() == replacing?.key)
                 }
             }
             .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search or enter any exercise")
-            .navigationTitle("Add exercise")
+            .navigationTitle(replacing == nil ? "Add exercise" : "Switch exercise")
             .toolbar { Button("Cancel") { dismiss() } }
         }
     }

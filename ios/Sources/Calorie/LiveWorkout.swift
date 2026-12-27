@@ -6,6 +6,7 @@ struct LiveWorkout: View {
     let workout: Workout
     let minimize: () -> Void
     @State private var adding = false
+    @State private var switching: Exercise?
     @State private var finishing = false
     @State private var discarding = false
     @State private var editing: Edit?
@@ -62,7 +63,7 @@ struct LiveWorkout: View {
                 Button("Finish") { finishing = true }.disabled(workout.count == 0 || busy)
             }
         }
-        .confirmationDialog("Save \(workout.count) completed sets? Unchecked sets will be left out.", isPresented: $finishing, titleVisibility: .visible) {
+        .confirmationDialog("Save \(workout.count) completed \(workout.count == 1 ? "set" : "sets")? Unchecked sets will be left out.", isPresented: $finishing, titleVisibility: .visible) {
             Button("Finish workout") { change { $0.finish() } }
         }
         .confirmationDialog("Discard all sets?", isPresented: $discarding, titleVisibility: .visible) {
@@ -84,6 +85,16 @@ struct LiveWorkout: View {
             ExercisePicker { move in
                 let last = previous(move.name)?.logged.map(\.fresh) ?? []
                 change { $0.exercises.append(Exercise(move.name, sets: last.isEmpty ? [TrainingSet()] : Array(last.prefix(freeSets)), demoID: move.demoID)) }
+            }
+        }
+        .sheet(item: $switching) { original in
+            ExercisePicker(replacing: original) { replacement in
+                var next = workout
+                guard next.switchExercise(original, to: replacement) else {
+                    model.message = "This exercise changed. Check the remaining sets and try again."
+                    return
+                }
+                change { $0 = next }
             }
         }
         .sheet(item: $editing) { edit in
@@ -137,6 +148,8 @@ struct LiveWorkout: View {
                 Spacer()
                 ExerciseDemo(move: move)
                 Menu {
+                    Button("Switch exercise", systemImage: "arrow.triangle.2.circlepath") { switching = move }
+                        .disabled(move.logged.count == move.sets.count || (!move.logged.isEmpty && workout.exercises.count >= 40))
                     if index > 0 {
                         Button(move.paired ? "Unpair" : "Superset with previous") { change { $0.exercises[index].paired.toggle() } }
                     }
@@ -209,7 +222,7 @@ private struct RestBar: View {
                 Button("+ 15s") { update(until.addingTimeInterval(15)) }
                 Button("Skip") { update(nil) }.padding(.leading, 10)
             } else {
-                Text("\(count) sets logged")
+                Text("\(count) \(count == 1 ? "set" : "sets") logged")
                 Spacer()
                 Button("Rest 90s") { update(Date.now.addingTimeInterval(90)) }
             }
@@ -271,12 +284,12 @@ private struct SetEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("Save") { commit(log: false) }.disabled(busy) }
             }
-            .onAppear { weight = String(row.kg); reps = String(row.reps) }
+            .onAppear { weight = row.kg == 0 ? "" : String(row.kg); reps = String(row.reps) }
         }.presentationDetents([.medium, .large])
     }
 
     private func commit(log: Bool) {
-        guard let kg = Double(weight.replacingOccurrences(of: ",", with: ".")), let number = Int(reps) else { failed = true; return }
+        guard let kg = Double((weight.isEmpty && row.kg == 0 ? "0" : weight).replacingOccurrences(of: ",", with: ".")), let number = Int(reps) else { failed = true; return }
         var result = row
         result.kg = kg
         result.reps = number

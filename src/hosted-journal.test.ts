@@ -1065,7 +1065,7 @@ describe('isolated hosted journal SQL authority', () => {
       reports: true,
       workouts: true,
     };
-    const grant = async (reports: boolean, expectedVersion: string | null) =>
+    const grant = async (reports: boolean, expectedVersion: string | null, workouts = true) =>
       unwrap(
         await rpc.nativeCommit(owner, {
           epoch,
@@ -1075,7 +1075,7 @@ describe('isolated hosted journal SQL authority', () => {
             {
               kind: 'healthAccess',
               id: access.id,
-              payload: JSON.stringify({ ...access, reports }),
+              payload: JSON.stringify({ ...access, reports, workouts }),
               expectedVersion,
             },
           ],
@@ -1236,7 +1236,42 @@ describe('isolated hosted journal SQL authority', () => {
         { nutrition: { proteinG: 4 }, waterMl: 200 },
       ],
     });
-    await grant(false, granted.records[0].version);
+    const labsOnly = await grant(true, granted.records[0].version, false);
+    expect(unwrap(await call('list_reports', {}))).toHaveProperty('items');
+    const plan = {
+      ...request(),
+      expectedVersion: null,
+      workout: {
+        ...workout,
+        id: crypto.randomUUID(),
+        template: true,
+        ended: undefined,
+        exercises: workout.exercises.map((e) => ({
+          ...e,
+          sets: e.sets.map((s) => ({ ...s, completed: undefined })),
+        })),
+      },
+    };
+    for (const denied of [
+      await call('list_workouts', {}),
+      await call('save_workout', plan),
+      await call('save_workout', session),
+    ]) {
+      expect(denied).toMatchObject({ ok: false, error: { code: 'consent_changed' } });
+    }
+    const both = await grant(true, labsOnly.records[0].version);
+    const savedPlan = await call('save_workout', plan);
+    expect(unwrap(savedPlan)).toMatchObject({ id: plan.workout.id });
+    expect(await call('save_workout', plan)).toEqual(savedPlan);
+    const list = unwrap(await call('list_workouts', {}));
+    expect(list).toMatchObject({
+      items: expect.arrayContaining([
+        expect.objectContaining({ id: plan.workout.id, template: true }),
+      ]),
+    });
+    expect(list).toHaveProperty('items.length', 2);
+    expect(unwrap(await call('list_reports', {}))).toHaveProperty('items');
+    await grant(false, both.records[0].version);
     expect(await call('list_markers', {})).toMatchObject({ ok: false });
     expect(await call('confirm_report_import', confirmed)).toMatchObject({ ok: false });
     unwrap(

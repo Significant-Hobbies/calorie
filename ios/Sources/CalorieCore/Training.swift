@@ -87,6 +87,27 @@ public struct Workout: Codable, Identifiable, Equatable, Sendable {
         }, template: template, now: now)
     }
 
+    public mutating func switchExercise(_ original: Exercise, to replacement: Exercise) -> Bool {
+        guard active, let index = exercises.firstIndex(of: original),
+              !replacement.key.isEmpty, replacement.key != original.key,
+              replacement.name.utf16.count <= 80, replacement.hasValidDemo else { return false }
+        // A weight or effort for one movement is not a target for a different movement.
+        let remaining = original.sets.filter { $0.completed == nil }.map {
+            TrainingSet(reps: $0.reps, warmup: $0.warmup)
+        }
+        guard !remaining.isEmpty else { return false }
+        let logged = original.logged
+        let next = Exercise(replacement.name, sets: remaining, paired: original.paired, demoID: replacement.demoID)
+        if logged.isEmpty {
+            exercises[index] = next
+        } else {
+            guard exercises.count < 40 else { return false }
+            exercises[index].sets = logged
+            exercises.insert(next, at: index + 1)
+        }
+        return true
+    }
+
     public mutating func finish(at date: Date = .now) {
         guard active, count > 0 else { return }
         for index in exercises.indices { exercises[index].sets = exercises[index].logged }
