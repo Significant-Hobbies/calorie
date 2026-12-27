@@ -543,6 +543,7 @@ struct YouView: View {
                 }
                 youSection("Your data") {
                     if !recoveryOnly {
+                    DeviceUsageControl()
                     ShareLink(item: CalorieExportPayload(document: model.document, hosted: model.hostedState), preview: SharePreview("Calorie journal")) {
                         Label("export journal", systemImage: "square.and.arrow.up").accessibilityLabel("Export journal").frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -796,6 +797,82 @@ private struct ProfileEditorView: View {
         SMSectionHeader(title, lede: subtitle, size: 34)
     }
     .padding(.top, 16)
+}
+
+private struct DeviceUsageControl: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var expanded = false
+    @State private var summary: DeviceUsageSummary?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                summary = expanded ? nil : model.deviceUsageSummary()
+                expanded.toggle()
+            } label: {
+                HStack {
+                    Label("device usage", systemImage: "chart.bar")
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down").font(.caption)
+                }
+                .frame(minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Device usage")
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            if expanded {
+                if let summary {
+                    DeviceUsageDetails(summary: summary)
+                } else {
+                    Text("No usage counts are available for the last 30 days on this device.")
+                        .font(CalorieType.caption)
+                }
+            }
+        }
+        .onDisappear { close() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { close() }
+        }
+    }
+
+    private func close() {
+        summary = nil
+        expanded = false
+    }
+}
+
+struct DeviceUsageDetails: View {
+    let summary: DeviceUsageSummary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Last 30 days on this device").font(CalorieType.headline)
+            LabeledContent("Logs saved", value: summary.logSaved.formatted())
+            LabeledContent("Edits saved", value: summary.entryEditSaved.formatted())
+            LabeledContent("Days with attempts", value: summary.recordedDays.formatted())
+            LabeledContent("Days with saves", value: summary.successfulSaveDays.formatted())
+            LabeledContent("Unsuccessful logs", value: summary.logSaveFailed.formatted())
+            LabeledContent("Unsuccessful edits", value: summary.entryEditSaveFailed.formatted())
+            Text("Counts may be incomplete. Sharing includes only totals and the date range, without journal entries.")
+                .font(CalorieType.caption)
+                .foregroundStyle(.secondary)
+            ShareLink(item: summary, preview: SharePreview("Calorie device counts")) {
+                Label("share counts only", systemImage: "square.and.arrow.up")
+                    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            }
+            Divider()
+        }
+        .privacySensitive()
+    }
+}
+
+extension DeviceUsageSummary: Transferable {
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .json) { summary in
+            try summary.exportData()
+        }
+    }
 }
 
 private struct CalorieExportPayload: Transferable {

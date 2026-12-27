@@ -1,11 +1,66 @@
 import CalorieCore
 import Foundation
 import XCTest
+import SwiftUI
 
 @testable import Calorie
 
 @MainActor
 final class CalorieLocalSaveTests: XCTestCase {
+    func testDeviceUsageIsAReadOnlyThirtyDayProjection() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = metricsURL(root)
+        let metrics = LocalInteractionMetricsStore(fileURL: file)
+        let zone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-26T19:00:00Z"))
+        XCTAssertNil(metrics.summary(now: now, timeZone: zone))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        metrics.record(.logSaved, now: now.addingTimeInterval(-30 * 86400), timeZone: zone)
+        XCTAssertNil(metrics.summary(now: now, timeZone: zone))
+        metrics.record(.logSaved, elapsedSeconds: 99, now: now.addingTimeInterval(-29 * 86400), timeZone: zone)
+        metrics.record(.logSaveFailed, now: now.addingTimeInterval(-86400), timeZone: zone)
+        metrics.record(.logSaved, now: now, timeZone: zone)
+        metrics.record(.entryEditSaved, now: now, timeZone: zone)
+        metrics.record(.entryEditSaveFailed, now: now, timeZone: zone)
+        let original = try Data(contentsOf: file)
+        let summary = try XCTUnwrap(metrics.summary(now: now, timeZone: zone))
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: summary.exportData()) as? NSDictionary)
+        XCTAssertEqual(payload, [
+            "window_start_day": "2026-11-28", "window_end_day": "2026-12-27",
+            "log_saved": 2, "entry_edit_saved": 1, "log_save_failed": 1,
+            "entry_edit_save_failed": 1, "successful_save_days": 2, "recorded_days": 3
+        ])
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [file.lastPathComponent])
+        let renderer = ImageRenderer(content: DeviceUsageDetails(summary: summary)
+            .padding(16).frame(width: 340).background(Color.white).environment(\.colorScheme, .light))
+        let shot = XCTAttachment(image: try XCTUnwrap(renderer.uiImage))
+        shot.name = "On-device counts using synthetic data"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    func testDeviceUsageRejectsMalformedAndOverflowingMetrics() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let metrics = LocalInteractionMetricsStore(fileURL: metricsURL(root))
+        let today = Date()
+        metrics.record(.entryEditSaveFailed, now: today)
+        XCTAssertEqual(metrics.summary(now: today)?.successfulSaveDays, 0)
+        metrics.record(.logSaved, now: today.addingTimeInterval(-172800))
+        var report = try loadMetrics(root)
+        report.days[0].counters["log_saved"] = Int.max
+        report.days[1].counters["log_saved"] = 1
+        try JSONEncoder().encode(report).write(to: metricsURL(root))
+        XCTAssertNil(metrics.summary(now: today))
+        report.days[0].counters = ["unknown": 1]
+        try JSONEncoder().encode(report).write(to: metricsURL(root))
+        XCTAssertNil(metrics.summary(now: today))
+        try Data("malformed".utf8).write(to: metricsURL(root))
+        XCTAssertNil(metrics.summary(now: today))
+    }
+
     func testOverflowingExistingMetricsAreDroppedWithoutRewritingSidecar() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
