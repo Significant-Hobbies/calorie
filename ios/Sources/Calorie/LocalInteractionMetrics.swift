@@ -36,6 +36,24 @@ struct LocalInteractionReport: Codable, Equatable {
     var days: [LocalInteractionDay]
 }
 
+/// A fixed projection. Never serialize the sidecar, per-day rows or journal.
+struct DeviceUsageSummary: Encodable, Sendable {
+    let windowStartDay: String
+    let windowEndDay: String
+    var logSaved = 0
+    var entryEditSaved = 0
+    var logSaveFailed = 0
+    var entryEditSaveFailed = 0
+    var successfulSaveDays = 0
+    var recordedDays = 0
+
+    func exportData() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        return try encoder.encode(self)
+    }
+}
+
 /// Stores only fixed-name interaction counts and elapsed-time totals locally.
 /// A sidecar write is best-effort and never participates in journal persistence.
 @MainActor
@@ -84,6 +102,40 @@ final class LocalInteractionMetricsStore {
         } catch {
             // Optional measurement must never interfere with saving the journal.
         }
+    }
+
+    /// Only called on an explicit request. Missing or invalid data is not zero.
+    func summary(now: Date = .now, timeZone: TimeZone = .current) -> DeviceUsageSummary? {
+        guard let report = try? loadReport(now: now, timeZone: timeZone),
+              (try? validate(report)) != nil else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let days = (0..<30).compactMap { offset in
+            calendar.date(byAdding: .day, value: -offset, to: now)
+                .map { Self.dayKey(for: $0, timeZone: timeZone) }
+        }
+        guard days.count == 30, let start = days.last, let end = days.first else { return nil }
+        var result = DeviceUsageSummary(windowStartDay: start, windowEndDay: end)
+        let fields: [LocalInteractionEvent: WritableKeyPath<DeviceUsageSummary, Int>] = [
+            .logSaved: \.logSaved, .entryEditSaved: \.entryEditSaved,
+            .logSaveFailed: \.logSaveFailed, .entryEditSaveFailed: \.entryEditSaveFailed
+        ]
+        let window = Set(days)
+        for row in report.days where window.contains(row.date) {
+            var recorded = false
+            var saved = false
+            for (event, field) in fields {
+                guard let count = row.counters[event.rawValue], count > 0 else { continue }
+                let (sum, overflow) = result[keyPath: field].addingReportingOverflow(count)
+                guard !overflow else { return nil }
+                result[keyPath: field] = sum
+                recorded = true
+                if event == .logSaved || event == .entryEditSaved { saved = true }
+            }
+            if recorded { result.recordedDays += 1 }
+            if saved { result.successfulSaveDays += 1 }
+        }
+        return result.recordedDays > 0 ? result : nil
     }
 
     private func loadReport(now: Date, timeZone: TimeZone) throws -> LocalInteractionReport {

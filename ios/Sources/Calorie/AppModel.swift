@@ -130,6 +130,12 @@ final class AppModel {
         if arguments.contains("--you-demo") { selectedTab = 3 }
     }
 
+    func deviceUsageSummary() -> DeviceUsageSummary? {
+        guard interactionMetricsEnabled, hasLoadedDocument, !isLoading, !isReplacingStore,
+              !needsCloudConfirmation, !pausedForCloudOwner else { return nil }
+        return interactionMetrics.summary()
+    }
+
     private static var demoArguments: [String] {
         #if DEBUG
         ProcessInfo.processInfo.arguments

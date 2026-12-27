@@ -4,6 +4,26 @@ import XCTest
 final class CalorieUITests: XCTestCase {
     override func setUpWithError() throws { continueAfterFailure = false }
 
+    func testDeviceUsageRequiresExplicitReviewAndDoesNotShareDemoData() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--fresh-demo", "--you-demo", "-calorie-illustrated-onboarding-seen-v1", "YES"]
+        app.launch()
+        let toggle = app.buttons["Device usage"]
+        for _ in 0..<6 where !toggle.isHittable { app.swipeUp() }
+        XCTAssertTrue(toggle.isHittable)
+        let empty = app.staticTexts["No usage counts are available for the last 30 days on this device."]
+        XCTAssertFalse(empty.exists)
+        toggle.tap()
+        XCTAssertTrue(empty.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["share counts only"].exists)
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "You settings without device counts"
+        shot.lifetime = .keepAlways
+        add(shot)
+        toggle.tap()
+        XCTAssertFalse(empty.exists)
+    }
+
     func testScreenReviewRequiresExplicitShare() {
         let app = XCUIApplication()
         app.launchArguments = ["--hosted-journal-demo", "--screen-review-demo", "-calorie-illustrated-onboarding-seen-v1", "YES"]
