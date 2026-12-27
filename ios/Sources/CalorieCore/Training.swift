@@ -32,12 +32,21 @@ public struct Exercise: Codable, Identifiable, Equatable, Sendable {
     public var name: String
     public var sets: [TrainingSet]
     public var paired: Bool
+    public var demoID: String?
 
-    public init(_ name: String, sets: [TrainingSet] = [TrainingSet()], paired: Bool = false) {
+    public var hasValidDemo: Bool {
+        guard let demoID else { return true }
+        return (1...96).contains(demoID.utf8.count) &&
+            demoID.utf8.allSatisfy { (65...90).contains($0) || (97...122).contains($0) ||
+                (48...57).contains($0) || $0 == 95 || $0 == 45 }
+    }
+
+    public init(_ name: String, sets: [TrainingSet] = [TrainingSet()], paired: Bool = false, demoID: String? = nil) {
         id = UUID()
         self.name = name
         self.sets = sets
         self.paired = paired
+        self.demoID = demoID
     }
 
     public var key: String { name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -68,13 +77,13 @@ public struct Workout: Codable, Identifiable, Equatable, Sendable {
         return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && name.utf16.count <= 80 &&
             exercises.count <= 40 && rows.count <= 200 && rows.allSatisfy(\.isValid) &&
             Set(rows.map(\.id)).count == rows.count && Set(exercises.map(\.id)).count == exercises.count &&
-            exercises.allSatisfy { !$0.key.isEmpty && $0.name.utf16.count <= 80 && !$0.sets.isEmpty } &&
+            exercises.allSatisfy { $0.hasValidDemo && !$0.key.isEmpty && $0.name.utf16.count <= 80 && !$0.sets.isEmpty } &&
             (ended.map { $0 >= started && count > 0 && !template } ?? true)
     }
 
     public func copy(template: Bool = false, now: Date = .now) -> Workout {
         Workout(name, exercises: exercises.map {
-            Exercise($0.name, sets: $0.sets.map(\.fresh), paired: $0.paired)
+            Exercise($0.name, sets: $0.sets.map(\.fresh), paired: $0.paired, demoID: $0.demoID)
         }, template: template, now: now)
     }
 

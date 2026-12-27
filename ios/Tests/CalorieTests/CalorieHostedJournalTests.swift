@@ -247,6 +247,18 @@ private actor HostedTransportFixture: CalorieHostedTransport {
 
 @MainActor
 final class CalorieHostedJournalTests: XCTestCase {
+    @MainActor
+    func testCatalogueAndCustomPlan() throws {
+        XCTAssertEqual(ExerciseCatalogue.terms.count, 99)
+        let plan = Workout("Core", exercises: [Exercise("Alternating bicycle", demoID: "Air_Bike")], template: true)
+        let restored = try JSONDecoder().decode(Workout.self, from: JSONEncoder().encode(plan))
+        XCTAssertTrue(restored.isValid)
+        XCTAssertEqual(restored.copy().exercises.first?.demoID, "Air_Bike")
+        XCTAssertEqual(ExerciseCatalogue.matches("alternating bicycle", training: [restored]), ["Alternating bicycle"])
+        XCTAssertTrue(ExerciseCatalogue.matches("flat bench", training: []).contains("Bench press"))
+        XCTAssertFalse(Workout("Invalid", exercises: [Exercise("Row", demoID: "../bad")]).isValid)
+    }
+
     private func model(store: CalorieStore, source: HostedSourceFixture, client: HostedTransportFixture, mirror: HostedMirrorFixture) -> AppModel {
         let directory = store.fileURL.deletingLastPathComponent()
         let runtime = MirrorRuntime(transports: [mirror], store: MirrorBookkeepingStore(fileURL: directory.appending(path: "mirror.json")))

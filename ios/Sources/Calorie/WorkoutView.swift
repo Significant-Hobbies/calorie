@@ -44,7 +44,10 @@ struct WorkoutView: View {
                 List {
                     Section("Exercises") {
                         ForEach(plan.exercises) { move in
-                            LabeledContent(move.name, value: "\(move.sets.count) sets")
+                            LabeledContent(move.name) {
+                                Text("\(move.sets.count) sets")
+                                ExerciseDemo(move: move)
+                            }
                         }
                     }
                     Button("Start workout") {
@@ -211,8 +214,68 @@ private struct WorkoutBuilder: View {
                     }.disabled(saving || moves.isEmpty || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || title.utf16.count > 80 || moves.reduce(0, { $0 + $1.sets.count }) > 200)
                 }
             }
-            .sheet(isPresented: $adding) { ExercisePicker { moves.append(Exercise($0)) } }
+            .sheet(isPresented: $adding) { ExercisePicker { moves.append($0) } }
         }
+    }
+}
+
+struct ExerciseDemo: View {
+    let move: Exercise
+    @State private var showing = false
+
+    var body: some View {
+        if let id = move.demoID, move.hasValidDemo {
+            Button { showing = true } label: {
+                Image(systemName: "photo.on.rectangle").frame(width: 44, height: 44)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Show demonstration for \(move.name)")
+            .sheet(isPresented: $showing) {
+                NavigationStack {
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            ForEach(0..<2) { position in
+                                let url = URL(string: "https://raw.githubusercontent.com/yuhonas/free-exercise-db/main/exercises/\(id)/\(position).jpg")
+                                AsyncImage(url: url) { phase in
+                                    switch phase {
+                                    case .success(let image):
+                                        image.resizable().scaledToFit()
+                                            .accessibilityLabel(position == 0 ? "Start position" : "End position")
+                                    case .failure:
+                                        Label("Image unavailable", systemImage: "photo").foregroundStyle(.secondary)
+                                    default: ProgressView()
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 120)
+                            }
+                            Text("Free Exercise DB · GitHub").font(.caption).foregroundStyle(.secondary)
+                        }.padding()
+                    }
+                    .navigationTitle(move.name)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("Done") { showing = false } }
+                }
+            }
+        }
+    }
+}
+
+enum ExerciseCatalogue {
+    static let terms: [String: String] = {
+        guard let url = Bundle.main.url(forResource: "Exercises", withExtension: "json"),
+              let data = try? Data(contentsOf: url) else { return [:] }
+        return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+    }()
+
+    static func matches(_ query: String, training: [Workout]) -> [String] {
+        var names = Dictionary(uniqueKeysWithValues: terms.keys.map { ($0.lowercased(), $0) })
+        for workout in Workout.starters + training {
+            for move in workout.exercises { names[move.key] = move.name }
+        }
+        return names.values.filter { name in
+            query.isEmpty || name.localizedCaseInsensitiveContains(query) ||
+                terms[name]?.localizedCaseInsensitiveContains(query) == true
+        }.sorted()
     }
 }
 
@@ -220,18 +283,26 @@ struct ExercisePicker: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
-    let choose: (String) -> Void
+    let choose: (Exercise) -> Void
+
+    private func select(_ name: String) {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let demo = model.document.training.sorted { $0.started > $1.started }
+            .lazy.flatMap(\.exercises).first { $0.key == key && $0.demoID != nil }?.demoID
+        choose(Exercise(name, demoID: demo))
+        dismiss()
+    }
 
     var body: some View {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let names = Set((Workout.starters + model.document.training).flatMap { $0.exercises.map(\.name) })
+        let names = ExerciseCatalogue.matches(query, training: model.document.training)
         NavigationStack {
             List {
                 if !query.isEmpty, query.utf16.count <= 80, !names.contains(where: { $0.lowercased() == query.lowercased() }) {
-                    Button("Add “\(query)”") { choose(query); dismiss() }
+                    Button("Add “\(query)”") { select(query) }
                 }
-                ForEach(names.sorted().filter { query.isEmpty || $0.localizedCaseInsensitiveContains(query) }, id: \.self) { name in
-                    Button(name) { choose(name); dismiss() }
+                ForEach(names, id: \.self) { name in
+                    Button(name) { select(name) }
                 }
             }
             .searchable(text: $text, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search or enter any exercise")

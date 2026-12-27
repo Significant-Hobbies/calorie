@@ -1,3 +1,4 @@
+import exercises from '../../../ios/Sources/Calorie/Resources/Exercises.json';
 import { canonicalJson, sha256 } from 'significant-hobbies-hub/hosted-journal';
 import type { z } from 'zod';
 import {
@@ -62,7 +63,38 @@ async function get(c: Context, kind: Kind, id: string) {
 export const getWorkout = (c: Context, i: Input<'get_workout'>) => get(c, 'workout', i.id);
 export const getReport = (c: Context, i: Input<'get_report'>) => get(c, 'labReport', i.id);
 
+async function catalogue(c: Context, i: Input<'list_workouts'>) {
+  const entries = new Map(
+    Object.entries(exercises).map(([name, terms]) => [
+      name.toLowerCase(),
+      { name, terms, demoID: null as string | null },
+    ])
+  );
+  const latest = new Map<string, number>();
+  for await (const r of scan(c, 'workout')) {
+    const w = nativeSchemas.workout.parse(JSON.parse(r.payload));
+    for (const move of w.exercises) {
+      const key = move.name.trim().toLowerCase();
+      const item = entries.get(key) ?? { name: move.name, terms: '', demoID: null };
+      if (move.demoID && Date.parse(w.started) > (latest.get(key) ?? -Infinity)) {
+        item.demoID = move.demoID;
+        latest.set(key, Date.parse(w.started));
+      }
+      entries.set(key, item);
+    }
+  }
+  const query = i.exercise?.toLowerCase() ?? '';
+  return page(
+    c,
+    i,
+    [...entries.values()]
+      .filter((e) => e.name.toLowerCase().includes(query) || e.terms.includes(query))
+      .sort((a, b) => a.name.localeCompare(b.name))
+  );
+}
+
 export async function workouts(c: Context, i: Input<'list_workouts'>) {
+  if (i.catalogue) return catalogue(c, i);
   const items = [];
   for await (const r of scan(c, 'workout')) {
     const w = nativeSchemas.workout.parse(JSON.parse(r.payload));

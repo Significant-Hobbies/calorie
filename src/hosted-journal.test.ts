@@ -1168,6 +1168,7 @@ describe('isolated hosted journal SQL authority', () => {
       exercises: [
         {
           name: 'Row',
+          demoID: 'Barbell_Deadlift',
           id: crypto.randomUUID(),
           paired: false,
           sets: [{ id: crypto.randomUUID(), kg: 20, reps: 10, warmup: false, completed: stamp }],
@@ -1175,12 +1176,31 @@ describe('isolated hosted journal SQL authority', () => {
       ],
     };
     const session = { ...request(), workout, expectedVersion: null };
+    expect(
+      await call('save_workout', {
+        ...session,
+        ...request(),
+        workout: { ...workout, exercises: [{ ...workout.exercises[0], demoID: '../unsafe' }] },
+      })
+    ).toMatchObject({ ok: false });
     const logged = await call('save_workout', session);
     expect(await call('save_workout', session)).toEqual(logged);
     expect(unwrap(await call('list_workouts', { exercise: 'row' }))).toMatchObject({
       items: [{ name: 'Pull' }],
     });
     expect(unwrap(await call('get_workout', { id: workout.id }))).toMatchObject({ data: workout });
+    expect(
+      unwrap(await call('list_workouts', { catalogue: true, exercise: 'flat bench' }))
+    ).toMatchObject({
+      items: expect.arrayContaining([expect.objectContaining({ name: 'Bench press' })]),
+    });
+    expect(unwrap(await call('list_workouts', { catalogue: true, exercise: 'row' }))).toMatchObject(
+      {
+        items: expect.arrayContaining([
+          expect.objectContaining({ name: 'Row', demoID: 'Barbell_Deadlift' }),
+        ]),
+      }
+    );
     const changes = unwrap(
       await rpc.changes(owner, { epoch, nativeRevision, cursor: granted.sequence, limit: 20 })
     );

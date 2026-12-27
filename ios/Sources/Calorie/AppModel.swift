@@ -259,6 +259,7 @@ final class AppModel {
                     if arguments.contains("--live-demo") {
                         var session = Workout.starters[0].copy(now: Date.now.addingTimeInterval(-1122))
                         session.exercises[0].sets = (0..<3).map { _ in TrainingSet(kg: 60) }
+                        session.exercises[0].demoID = "Barbell_Bench_Press_-_Medium_Grip"
                         session.exercises[0].sets[0].completed = .now
                         session.restUntil = Date.now.addingTimeInterval(90)
                         document.workouts = [session]

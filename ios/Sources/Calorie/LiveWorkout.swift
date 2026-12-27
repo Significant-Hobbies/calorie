@@ -81,9 +81,9 @@ struct LiveWorkout: View {
             Button("Cancel", role: .cancel) {}
         }
         .sheet(isPresented: $adding) {
-            ExercisePicker { title in
-                let last = previous(title)?.logged.map(\.fresh) ?? []
-                change { $0.exercises.append(Exercise(title, sets: last.isEmpty ? [TrainingSet()] : Array(last.prefix(freeSets)))) }
+            ExercisePicker { move in
+                let last = previous(move.name)?.logged.map(\.fresh) ?? []
+                change { $0.exercises.append(Exercise(move.name, sets: last.isEmpty ? [TrainingSet()] : Array(last.prefix(freeSets)), demoID: move.demoID)) }
             }
         }
         .sheet(item: $editing) { edit in
@@ -135,6 +135,7 @@ struct LiveWorkout: View {
                     Text(move.name).font(CalorieType.title3.bold())
                 }
                 Spacer()
+                ExerciseDemo(move: move)
                 Menu {
                     if index > 0 {
                         Button(move.paired ? "Unpair" : "Superset with previous") { change { $0.exercises[index].paired.toggle() } }
