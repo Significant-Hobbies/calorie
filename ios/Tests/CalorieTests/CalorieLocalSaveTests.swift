@@ -104,6 +104,31 @@ final class CalorieLocalSaveTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), durationData)
     }
 
+    func testMarkedSessionsSaveMealsWithoutChangingDeviceCounts() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = CalorieStore(fileURL: root.appending(path: "journal.json"))
+        let metrics = LocalInteractionMetricsStore(fileURL: metricsURL(root))
+        let food = Food(name: "Synthetic bowl", servingName: "1 bowl",
+                        nutrients: Nutrients(calories: 300, protein: 20, carbohydrates: 40, fibre: 5))
+        let sessions = [
+            ["Calorie"], ["Calorie", "--quick-log-demo"],
+            ["Calorie", "--persistent-ui-fixture", UUID().uuidString],
+            ["Calorie", "--cleanup-persistent-ui-fixture"]
+        ]
+        for arguments in sessions {
+            let model = AppModel(store: store, interactionMetrics: metrics, additionalMeasurementArguments: arguments)
+            await model.load()
+            let saved = await model.log(food, servings: 1, meal: .lunch, at: model.selectedDate)
+            XCTAssertTrue(saved)
+            let report = try loadMetrics(root)
+            XCTAssertEqual(interactionCount(.logSaved, in: report), 1)
+            XCTAssertEqual(interactionCount(.logSaveFailed, in: report), 0)
+        }
+        let reloaded = try await store.load()
+        XCTAssertEqual(reloaded.foodEntries.count, sessions.count)
+    }
+
     func testConcurrentQuickLogSavesBothPersistAndAreMeasured() async throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
