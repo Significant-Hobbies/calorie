@@ -108,7 +108,8 @@ final class AppModel {
         cloudOwner: CalorieCloudOwner? = nil,
         interactionMetrics: LocalInteractionMetricsStore? = nil,
         hostedClient: (any CalorieHostedTransport)? = nil,
-        hostedFence: (any CalorieHostedSource)? = nil
+        hostedFence: (any CalorieHostedSource)? = nil,
+        additionalMeasurementArguments: [String] = []
     ) {
         self.store = store
         self.mirror = mirror
@@ -121,7 +122,7 @@ final class AppModel {
             fileURL: store.fileURL.deletingLastPathComponent().appending(path: "interaction-metrics-v1.json")
         )
         let arguments = Self.demoArguments
-        interactionMetricsEnabled = !arguments.contains(where: {
+        interactionMetricsEnabled = !(arguments + additionalMeasurementArguments).contains(where: {
             $0.hasSuffix("-demo") || $0 == "--persistent-ui-fixture" || $0 == "--cleanup-persistent-ui-fixture"
         })
         if arguments.contains("--workout-demo") || arguments.contains("--live-demo") { selectedTab = 4 }
